@@ -28,7 +28,86 @@ def _outer_block_for(prim_func):
     return node if "blockIdx" in str(node.thread_binding) else None
 
 
-def strip_mine_grid(prim_func, *, num_ctas, cta_var):
+def _freshen(stmt, suffix):
+    """Uniquely rename every bound For/Bind var in ``stmt`` with ``suffix``.
+
+    Sequencing two stage bodies that share bound-var objects (e.g. an inner
+    ``Bind(i, ...)``) makes the arith analyzer bind one var to two values. This
+    recursively alpha-renames every bound var (For loop vars, Bind vars) to a
+    fresh ``name + suffix`` var, threading the renaming through both the binding
+    sites and their uses, so stages become independent. TVM's ``substitute``
+    alone cannot do this (it does not rename binding occurrences).
+    """
+
+    def rec(node, env):
+        # For: rename loop_var, recurse into min/extent (outer env) and body
+        # (env + the fresh loop var).
+        if isinstance(node, tirx.For):
+            new_var = tirx.Var(node.loop_var.name + suffix, node.loop_var.dtype)
+            inner = dict(env)
+            inner[node.loop_var] = new_var
+            return tirx.For(
+                new_var,
+                _sub(node.min, env),
+                _sub(node.extent, env),
+                node.kind,
+                rec(node.body, inner),
+                thread_binding=node.thread_binding,
+                annotations=node.annotations,
+            )
+        if isinstance(node, tirx.SBlockRealize):
+            new_block = rec_block(node.block, env)
+            return tirx.SBlockRealize(node.iter_values, node.predicate, new_block)
+        if isinstance(node, tirx.SeqStmt):
+            # A Bind(var, value) has no body; its scope is the REST of the
+            # sequence. Rename its var and thread the binding into the
+            # following statements.
+            out = []
+            env = env
+            for s in node:
+                if type(s).__name__ == "Bind":
+                    new_var = tirx.Var(s.var.name + suffix, s.var.dtype)
+                    env = dict(env)
+                    env[s.var] = new_var
+                    out.append(type(s)(new_var, _sub(s.value, env)))
+                else:
+                    out.append(rec(s, env))
+            return tirx.SeqStmt(out)
+        if isinstance(node, tirx.IfThenElse):
+            return tirx.IfThenElse(
+                _sub(node.condition, env),
+                rec(node.then_case, env),
+                rec(node.else_case, env) if node.else_case is not None else None,
+            )
+        if isinstance(node, tirx.BufferStore):
+            return tirx.BufferStore(
+                node.buffer, _sub(node.value, env), [_sub(i, env) for i in node.indices]
+            )
+        if isinstance(node, tirx.Evaluate):
+            return tirx.Evaluate(_sub(node.value, env))
+        # Fallback: substitute exprs, leave structure (covers AttrStmt, etc.).
+        return node
+
+    def rec_block(block, env):
+        return tirx.SBlock(
+            block.iter_vars,
+            block.reads,
+            block.writes,
+            block.name_hint,
+            rec(block.body, env),
+            init=block.init,
+            alloc_buffers=block.alloc_buffers,
+            match_buffers=block.match_buffers,
+            annotations=block.annotations,
+        )
+
+    def _sub(expr, env):
+        return tirx.stmt_functor.substitute(expr, env) if env else expr
+
+    return rec(stmt, {})
+
+
+def strip_mine_grid(prim_func, *, num_ctas, cta_var, suffix=""):
     """Rewrite the outer block For into a persistent virtual-block loop.
 
     ``num_ctas`` is the fixed physical grid size; ``cta_var`` is a Var bound to
@@ -42,13 +121,20 @@ def strip_mine_grid(prim_func, *, num_ctas, cta_var):
     if outer is None or not isinstance(outer.extent, tirx.IntImm):
         return None
 
+    return _strip_mine_body(outer, outer.body, num_ctas=num_ctas, cta_var=cta_var, suffix=suffix)
+
+
+def _strip_mine_body(outer, body, *, num_ctas, cta_var, suffix=""):
+    """Strip-mine ``body`` (the inner body of the block For ``outer``)."""
+    if not isinstance(outer.extent, tirx.IntImm):
+        return None
     loop_var = outer.loop_var
     extent = int(outer.extent)
-    i = tirx.Var(loop_var.name + "_i", loop_var.dtype)
+    i = tirx.Var(loop_var.name + "_i" + suffix, loop_var.dtype)
 
     # Every use of the original block var becomes cta_var + i * num_ctas.
     virtual_index = cta_var + i * tirx.IntImm(loop_var.dtype, num_ctas)
-    new_body = tirx.stmt_functor.substitute(outer.body, {loop_var: virtual_index})
+    new_body = tirx.stmt_functor.substitute(body, {loop_var: virtual_index})
 
     # Guard virtual blocks that overshoot the original grid (extent % num_ctas).
     guarded = tirx.IfThenElse(virtual_index < extent, new_body, None)
@@ -109,4 +195,109 @@ def make_persistent(prim_func, *, num_ctas):
         prim_func.ret_type,
         prim_func.buffer_map,
         attrs=prim_func.attrs,
+    )
+
+
+def _storage_sync():
+    return tirx.Evaluate(
+        tirx.Call(
+            "int32",
+            tvm.ir.Op.get("tirx.tvm_storage_sync"),
+            [tirx.StringImm("shared")],
+        )
+    )
+
+
+def merge_stages_persistent(prim_funcs, *, num_ctas):
+    """Sequence ``prim_funcs`` into one persistent ``num_ctas``-CTA launch.
+
+    Each stage is strip-mined to the shared persistent grid (its block space
+    covered by virtual-block loops), and the strip-mined stage bodies are
+    sequenced inside a single ``blockIdx`` For with a shared-memory barrier
+    between stages. Params, buffer_map, and attrs are unioned across stages.
+    All stages must share the same per-CTA thread For nest (thread re-striding
+    across different thread counts is a separate pass). Returns ``None`` when
+    any stage is not a simple single-block-axis launch.
+    """
+    if not prim_funcs:
+        return None
+
+    # Strip-mine every stage to the same persistent grid, giving each stage a
+    # FRESH cta var so the arith analyzer never re-binds one var across two
+    # stage guard expressions. The fresh var is bound to the shared outer
+    # blockIdx var by substitution when sequencing below.
+    stage_loops = []
+    cta_template = None
+    for idx, pf in enumerate(prim_funcs):
+        outer = _outer_block_for(pf)
+        if outer is None or not isinstance(outer.extent, tirx.IntImm):
+            return None
+        # Freshen this stage's inner body so its bound vars (inner loop vars,
+        # Bind vars) are unique across stages. The outer block var is excluded
+        # (it becomes the shared persistent cta var via strip-mining).
+        freshened_inner = _freshen(outer.body, f"_s{idx}")
+        fresh_cta = tirx.Var(f"cta_s{idx}", outer.loop_var.dtype)
+        vb_loop = _strip_mine_body(
+            outer, freshened_inner, num_ctas=num_ctas, cta_var=fresh_cta, suffix=f"_s{idx}"
+        )
+        if vb_loop is None:
+            return None
+        if cta_template is None:
+            cta_template = outer
+        stage_loops.append((fresh_cta, vb_loop, outer))
+
+    # The single persistent blockIdx var for the merged launch.
+    outer = cta_template
+    cta_var = outer.loop_var
+
+    # Sequence the virtual loops with a shared barrier between stages,
+    # substituting each stage's fresh cta var with the shared blockIdx var.
+    sequenced = []
+    for idx, (fresh_cta, vb_loop, _) in enumerate(stage_loops):
+        if idx:
+            sequenced.append(_storage_sync())
+        sequenced.append(tirx.stmt_functor.substitute(vb_loop, {fresh_cta: cta_var}))
+    body = sequenced[0] if len(sequenced) == 1 else tirx.SeqStmt(sequenced)
+
+    block_for = tirx.For(
+        cta_var,
+        0,
+        num_ctas,
+        outer.kind,
+        body,
+        thread_binding=outer.thread_binding,
+        annotations=outer.annotations,
+    )
+
+    # Union the SBlock contents and PrimFunc signature across stages.
+    first = prim_funcs[0].body.block
+    reads, writes = [], []
+    for pf in prim_funcs:
+        reads.extend(pf.body.block.reads)
+        writes.extend(pf.body.block.writes)
+    new_block = tirx.SBlock(
+        first.iter_vars,
+        reads,
+        writes,
+        first.name_hint,
+        block_for,
+        alloc_buffers=first.alloc_buffers,
+        annotations=first.annotations,
+    )
+    new_realize = tirx.SBlockRealize(
+        prim_funcs[0].body.iter_values, prim_funcs[0].body.predicate, new_block
+    )
+
+    params, buffer_map = [], {}
+    for pf in prim_funcs:
+        for p in pf.params:
+            if p not in buffer_map:
+                params.append(p)
+                buffer_map[p] = pf.buffer_map[p]
+    return tirx.PrimFunc(
+        params,
+        new_realize,
+        prim_funcs[0].ret_type,
+        buffer_map,
+        attrs=prim_funcs[0].attrs,
     )
