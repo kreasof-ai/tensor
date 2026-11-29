@@ -58,3 +58,55 @@ def strip_mine_grid(prim_func, *, num_ctas, cta_var):
     trips = (extent + num_ctas - 1) // num_ctas
     virtual_loop = tirx.For(i, 0, trips, tirx.ForKind.SERIAL, guarded)
     return virtual_loop
+
+
+def make_persistent(prim_func, *, num_ctas):
+    """Return a persistent-grid copy of ``prim_func`` over ``num_ctas`` CTAs.
+
+    Replaces the outer ``blockIdx`` For (extent ``grid``) with a fixed
+    ``num_ctas``-CTA launch whose body strip-mines the original grid. Every
+    other PrimFunc field — params, ret_type, buffer_map, and attrs (notably
+    ``global_symbol``, which the CUDA backend requires) — is preserved, so the
+    result lowers through the normal tilelang/CUDA pipeline. Returns ``None``
+    when the kernel is not a simple single-block-axis launch.
+    """
+    outer = _outer_block_for(prim_func)
+    if outer is None or not isinstance(outer.extent, tirx.IntImm):
+        return None
+
+    cta_var = outer.loop_var
+    vb_loop = strip_mine_grid(prim_func, num_ctas=num_ctas, cta_var=cta_var)
+    if vb_loop is None:
+        return None
+
+    block_for = tirx.For(
+        cta_var,
+        0,
+        num_ctas,
+        outer.kind,
+        vb_loop,
+        thread_binding=outer.thread_binding,
+        annotations=outer.annotations,
+    )
+    old_block = prim_func.body.block
+    new_block = tirx.SBlock(
+        old_block.iter_vars,
+        old_block.reads,
+        old_block.writes,
+        old_block.name_hint,
+        block_for,
+        init=old_block.init,
+        alloc_buffers=old_block.alloc_buffers,
+        match_buffers=old_block.match_buffers,
+        annotations=old_block.annotations,
+    )
+    new_realize = tirx.SBlockRealize(
+        prim_func.body.iter_values, prim_func.body.predicate, new_block
+    )
+    return tirx.PrimFunc(
+        prim_func.params,
+        new_realize,
+        prim_func.ret_type,
+        prim_func.buffer_map,
+        attrs=prim_func.attrs,
+    )
