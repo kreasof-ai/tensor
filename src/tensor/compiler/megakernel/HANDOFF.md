@@ -26,14 +26,36 @@
 L2 mailbox, grid sync / PDL, 228 KiB shared envelope, occupancy tiers,
 persistent-state detection (KV cache / conv_state).
 
-## The remaining hard core (NOT done — this is the multi-week part)
+## §6 lowering blocker — SOLVED (2026-11-29)
 
-Getting a hand-reconstructed persistent PrimFunc through **tilelang lowering**.
-The strip-mine pass produces correct virtual-block loops, but assembling them
-into a full persistent kernel (block For + thread bindings + buffer_map +
-SBlock metadata) and lowering fails with IR-invariant errors (KeyError in Map).
-Tilelang's lowering has strict internal invariants that hand-built TIRx must
-satisfy exactly; this is deep tilelang IR-internals work.
+The "multi-week" lowering blocker was a one-line omission: the
+hand-reconstructed PrimFunc dropped `attrs` (which carries `global_symbol`,
+required by the CUDA backend at `compiler/cuda/build.py`). Preserving
+`attrs=pf.attrs` makes the persistent grid lower cleanly through tilelang.
+
+`stripmine.make_persistent(prim_func, num_ctas=N)` rebuilds the PrimFunc
+preserving params, ret_type, buffer_map, and attrs. **Validated bit-correct:**
+the original 9-CTA `add` kernel and its persistent 9-CTA strip-mined copy
+produce bitwise-identical output on sm_89 (max abs diff 0.0, torch.equal True).
+
+## The remaining hard core
+
+1. **Thread re-striding / multi-thread-count stages.** `make_persistent` keeps
+   each stage's own thread For, so stages written for 64/128 threads can be
+   strip-mined at their own count and sequenced. For tighter packing, add
+   re-striding to run all stages at one persistent thread count.
+2. **Multi-stage merge (the actual decode win).** `transform.merge_pair`
+   sequences a consumer's body after the producer's with a shared barrier, but
+   requires identical launch shapes. The megakernel path: strip-mine every
+   stage to the SAME persistent grid (e.g. 256 CTAs), then `merge_pair` the
+   strip-mined stages so their launches match. Extend to N stages.
+3. **Shared-memory union across stages** (map each stage's `shared` allocs onto
+   one union byte array, `max_i L(s_i)` not `sum_i`).
+4. **Cross-CTA mailbox sync** for attention (split-KV window_merge) and MoE
+   (data-dependent routing) — the CROSS_CTA cases (unified coherent L2 on
+   sm_89 → in-kernel L2 mailbox / grid_sync per the manual §7 table).
+5. **DP cut-point integration** into `akas/compilation/policy.py`, then
+   end-to-end stream A/B qualification of the decode megakernel vs vLLM.
 
 Sub-parts still to build (per DESIGN.md):
 1. Persistent-kernel IR assembly that passes tilelang lowering (the blocker).

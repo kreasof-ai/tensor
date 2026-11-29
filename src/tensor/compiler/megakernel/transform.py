@@ -75,5 +75,9 @@ def merge_pair(producer, consumer, *, shared_buffer, profile):
 
     new_body = _Splice().visit(producer.body)
     return tirx.PrimFunc(
-        producer.params, new_body, producer.ret_type, producer.buffer_map
+        producer.params,
+        new_body,
+        producer.ret_type,
+        producer.buffer_map,
+        attrs=producer.attrs,
     )
