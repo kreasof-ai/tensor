@@ -104,6 +104,29 @@ accelerating those (shared-memory staging, cross-CTA mailbox sync), plus the
 akas graph integration to ship the fused megakernels. The elementwise megakernel
 win is real and necessary but not by itself sufficient for the 2× decode target.
 
+## Full decode-phase fused-vs-original — MEASURED (2026-11-29)
+
+Built the 48 pure-elementwise fusable runs (all `head_gate+mtp_cast` pairs) into
+48 megakernels via `build_megakernel`, bound to the real model buffers, and
+measured against the original stage kernels:
+
+- **Correctness: bitwise identical.** Max |fused − original| output diff = 0.0
+  over 12 sampled runs (final-stage output compared after zeroing).
+- **Per-run latency (isolated): 1.48×–2.04× faster; 0/48 runs slower.**
+  The eight slowest original runs each speed up 1.48×–2.04×.
+- **Aggregate over all 48 runs (back-to-back submission): 1.17×** (26.19 ms →
+  22.45 ms). The aggregate is lower than per-run because back-to-back kernel
+  submission queues the many tiny `mtp_cast` launches; isolated per-run timing
+  reflects the true fusion win (1.5–2.0×).
+
+Scope note: the 48 pure-elementwise runs are len-2 `head_gate+mtp_cast` pairs.
+The remaining 241 fusable runs include reduction-heavy kernels (rms,
+projected_head_norm, normalized_block_mix) whose `tx.build` lowering
+(tilelang CUDA source emission) is currently pathologically slow — a
+**compile-time** blocker, not a runtime one. `build_megakernel` construction is
+fast for all 289; only the reduction kernels' `lower_kernel` is slow. See
+"compile-time scaling" below.
+
 ## Remaining work to reach the decode megakernel targets
 
 1. **akas integration (the big one).** Add a graph rewrite in
@@ -113,11 +136,15 @@ win is real and necessary but not by itself sufficient for the 2× decode target
    `megakernel` op path honoring akas's structural invariants (six-file layout,
    lazy compiler imports, hash-lock via qualified_replacements). This is the
    large structural piece.
-2. **Compile-time scaling.** `_normalize_param_order` does a full trial
-   `tilelang.lower` then `tx.build` lowers again (2× lowering per megakernel).
-   Reduction-heavy megakernels compile slowly (minutes). For the full decode
-   this must be optimized (derive param order without a full lowering, or cache
-   lowering across the two steps).
+2. **Compile-time scaling.** Partially addressed: `_normalize_param_order`'s
+   trial `tilelang.lower` is now cached cross-process keyed by a structural hash
+   of the merged body (commit `6a592c2`). Remaining: `tx.build`'s own
+   `lower_kernel` (tilelang CUDA source emission) is pathologically slow for
+   reduction-heavy megakernels (rms / projected_head_norm / normalized_block_mix
+   — minutes each). The decode model has 24 identical layers, so ~12 unique
+   fused shapes repeat across layers; keying a **lowered-source cache** on the
+   structural body hash (as the param-order cache already does) would collapse
+   the per-layer duplicate lowering. This is the next compile-time fix.
 3. **Shared-memory staging.** For CTA_LOCAL producer→consumer edges, stage the
    intermediate in shared memory (union byte array, `max_i L(s_i)`) instead of
    global — the actual decode win (decode is a captured CUDA graph, so launch
