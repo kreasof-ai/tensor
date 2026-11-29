@@ -136,15 +136,19 @@ fast for all 289; only the reduction kernels' `lower_kernel` is slow. See
    `megakernel` op path honoring akas's structural invariants (six-file layout,
    lazy compiler imports, hash-lock via qualified_replacements). This is the
    large structural piece.
-2. **Compile-time scaling.** Partially addressed: `_normalize_param_order`'s
-   trial `tilelang.lower` is now cached cross-process keyed by a structural hash
-   of the merged body (commit `6a592c2`). Remaining: `tx.build`'s own
-   `lower_kernel` (tilelang CUDA source emission) is pathologically slow for
-   reduction-heavy megakernels (rms / projected_head_norm / normalized_block_mix
-   — minutes each). The decode model has 24 identical layers, so ~12 unique
-   fused shapes repeat across layers; keying a **lowered-source cache** on the
-   structural body hash (as the param-order cache already does) would collapse
-   the per-layer duplicate lowering. This is the next compile-time fix.
+2. **Compile-time scaling — SOLVED (commit `a7d1f0d`).** The double-lowering is
+   eliminated: `build_megakernel_artifact` reuses the trial `tilelang.lower`
+   (that param-order normalization already performs) and feeds its `device_mod`
+   + CUDA source straight into the backend post-lowering steps, skipping the
+   second `lower_kernel` in `tx.build`. A body-hash **lowered-source cache**
+   (`~/.cache/tensor/megakernel`, keyed on `sha256(tvm.ir.save_json(body))[:32]`
+   + target) persists `param_order` + `cuda` + `device_mod` across processes.
+   Verified on the reduction-heavy run `[22,25)` (concatenate +
+   normalized_block_mix + rms): slow path **758.2s** → fast path **0.76s** warm
+   (cross-layer `cache_hit`), byte-identical `kernel.cubin`, bitwise-equal GPU
+   outputs, equal launch/abi/arguments. With 24 identical layers sharing ~12
+   unique fused bodies, the ~289 duplicate lowerings collapse to ~12 cold
+   lowerings (each still slow, once) + fast cache hits.
 3. **Shared-memory staging.** For CTA_LOCAL producer→consumer edges, stage the
    intermediate in shared memory (union byte array, `max_i L(s_i)`) instead of
    global — the actual decode win (decode is a captured CUDA graph, so launch
