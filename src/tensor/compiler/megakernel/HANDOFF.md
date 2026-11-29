@@ -106,26 +106,38 @@ win is real and necessary but not by itself sufficient for the 2× decode target
 
 ## Full decode-phase fused-vs-original — MEASURED (2026-11-29)
 
-Built the 48 pure-elementwise fusable runs (all `head_gate+mtp_cast` pairs) into
-48 megakernels via `build_megakernel`, bound to the real model buffers, and
-measured against the original stage kernels:
+Built every guard-legal fusable run (145 of 289; the 144 containing a re-strided
+`normalized_block_mix` are declined by the fusion-legality guard, commit
+`e837fa9`) into megakernels via `build_megakernel` + the lowered-source fast
+path, bound to the real model buffers, and measured against the original stage
+kernels (L40S):
 
-- **Correctness: bitwise identical.** Max |fused − original| output diff = 0.0
-  over 12 sampled runs (final-stage output compared after zeroing).
-- **Per-run latency (isolated): 1.48×–2.04× faster; 0/48 runs slower.**
-  The eight slowest original runs each speed up 1.48×–2.04×.
-- **Aggregate over all 48 runs (back-to-back submission): 1.17×** (26.19 ms →
-  22.45 ms). The aggregate is lower than per-run because back-to-back kernel
-  submission queues the many tiny `mtp_cast` launches; isolated per-run timing
-  reflects the true fusion win (1.5–2.0×).
+- **Correctness: bitwise identical.** Max |fused − original| = 0.00 over 25
+  sampled runs spanning every accepted kind (0 runs above 1e-3).
+- **Full-set latency (all 145 runs, 338 stage-ops): 1.29× faster** (126.09 ms →
+  98.08 ms back-to-back).
+- **Per-kind (isolated per-run — the true fusion win):**
+  - `message_blend+rms` ×48: **1.71×**
+  - `projected_head_norm` ×48: **1.56×**
+  - `head_gate+mtp_cast` ×48: **1.51×**
+  - `rms` ×1: **1.53×**
 
-Scope note: the 48 pure-elementwise runs are len-2 `head_gate+mtp_cast` pairs.
-The remaining 241 fusable runs include reduction-heavy kernels (rms,
-projected_head_norm, normalized_block_mix) whose `tx.build` lowering
-(tilelang CUDA source emission) is currently pathologically slow — a
-**compile-time** blocker, not a runtime one. `build_megakernel` construction is
-fast for all 289; only the reduction kernels' `lower_kernel` is slow. See
-"compile-time scaling" below.
+The 1.29× aggregate is lower than the per-run figures because back-to-back
+submission of many tiny kernels queues launches; the captured CUDA graph in the
+real runtime amortizes that, so the per-run 1.5–1.7× is representative of the
+fused segments.
+
+**Build time:** all 145 megakernels build in **142 s** total (the guard rejects
+the 144 pathological runs in ~0.04 s each; without it, a single one — run
+[34,38) — takes 1262.7 s → 8.2 MB cubin, doubly measured).
+
+Scope note: the fused set covers the elementwise + light-reduction runs. The
+144 declined runs all contain a re-strided `normalized_block_mix` (MoE mix)
+that blows up into per-thread `values[8192]` arrays — those need a different
+treatment (the compute-dominant GEMM/attention/MoE path), not elementwise
+fusion. Reaching 2× decode end-to-end still requires that path plus the akas
+integration; the elementwise/light-reduction fusion win measured here is real
+and bit-exact but does not by itself reach 2×.
 
 ## Remaining work to reach the decode megakernel targets
 
