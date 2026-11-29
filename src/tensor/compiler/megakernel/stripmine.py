@@ -195,7 +195,9 @@ def _flatten_strip_mine(prim_func, *, num_ctas, suffix=""):
     for e in extents:
         total *= e
 
-    cta_var = outer.loop_var
+    # A FRESH cta var, distinct from the original block vars (using outer's own
+    # var would make the reconstruction self-referential and collapse it).
+    cta_var = tirx.Var("cta" + suffix, outer.loop_var.dtype)
     i = tirx.Var("flat_i" + suffix, outer.loop_var.dtype)
     virtual_index = cta_var + i * tirx.IntImm(outer.loop_var.dtype, num_ctas)
 
@@ -214,7 +216,7 @@ def _flatten_strip_mine(prim_func, *, num_ctas, suffix=""):
     guarded = tirx.IfThenElse(virtual_index < total, recon, None)
     trips = (total + num_ctas - 1) // num_ctas
     virtual_loop = tirx.For(i, 0, trips, tirx.ForKind.SERIAL, guarded)
-    return outer, virtual_loop
+    return outer, cta_var, virtual_loop
 
 
 def make_persistent(prim_func, *, num_ctas):
@@ -230,8 +232,7 @@ def make_persistent(prim_func, *, num_ctas):
     result = _flatten_strip_mine(prim_func, num_ctas=num_ctas)
     if result is None:
         return None
-    outer, vb_loop = result
-    cta_var = outer.loop_var
+    outer, cta_var, vb_loop = result
 
     block_for = tirx.For(
         cta_var,
@@ -386,19 +387,14 @@ def merge_stages_persistent(prim_funcs, *, num_ctas):
         result = _flatten_strip_mine(freshened, num_ctas=num_ctas, suffix=f"_s{idx}")
         if result is None:
             return None
-        outer_t, vb_loop = result
-        # The flatten used the (single) outer block var as the cta var; freshen
-        # it per stage so the arith analyzer never re-binds one var, then bind
-        # it to the shared persistent blockIdx var when sequencing below.
-        fresh_cta = tirx.Var(f"cta_s{idx}", outer_t.loop_var.dtype)
-        vb_loop = tirx.stmt_functor.substitute(vb_loop, {outer_t.loop_var: fresh_cta})
+        outer_t, fresh_cta, vb_loop = result
         if cta_template is None:
             cta_template = outer_t
         stage_loops.append((fresh_cta, vb_loop, outer_t))
 
     # The single persistent blockIdx var for the merged launch.
     outer = cta_template
-    cta_var = outer.loop_var
+    cta_var = tirx.Var("cta", outer.loop_var.dtype)
 
     # Sequence the virtual loops with a shared barrier between stages,
     # substituting each stage's fresh cta var with the shared blockIdx var.
