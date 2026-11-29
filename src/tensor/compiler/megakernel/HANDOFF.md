@@ -82,14 +82,24 @@ The six sub-mechanisms, all in `stripmine.py`, all proven bit-correct:
    with `tvm_storage_sync("shared")` barriers.
 6. `_normalize_param_order` — reorder params to tilelang's emission order.
 
-## Decode-stream fusion potential (from decode-b1-t1 phase)
+## Decode-stream fusion sweep — VALIDATED (2026-11-29)
 
-2872 calls; 1682 are fusable elementwise/norm (add/rms/mtp_cast/concat/head_gate/
-message_blend/projected_head_norm/normalized_block_mix/residual_short_conv).
-Fusing the 577 maximal consecutive-fusable runs into one megakernel each reduces
-the decode kernel count 2872 → 1767 (~38%). 289 runs have length>=2 (1394 calls).
-This is BEFORE the larger win of keeping intermediates CTA-local (shared/reg)
-instead of round-tripping global memory.
+Ran `build_megakernel` over all 289 fusable runs (length>=2) in the decode
+phase (hybrid-lane-mma-recon). **All 289 construct successfully, 0 failures**
+(~0.35s construction each). Fusing them reduces the decode kernel count:
+
+  **2872 → 1767 kernels (38.5% reduction).**
+
+IMPORTANT HONEST NOTE: 38.5% kernel-count reduction is NOT 2× decode. Decode
+is a captured CUDA graph (launch overhead already amortized), so the win must
+come from (a) eliminating global round-trips via shared-memory staging of
+intermediates, and (b) fusing the compute-dominant GEMMs (689 bf16_linear) +
+attention (relative_decode_grouped) + MoE (block_scaled_experts), which the
+current elementwise-only fusion does NOT touch. The elementwise fusion reduces
+fixed per-kernel GPU cost (occupancy ramp, tail effect) but the GEMMs dominate
+decode FLOPs/bytes. Reaching 2× decode requires the remaining work below,
+especially GEMM + shared-memory staging, not just elementwise kernel-count
+reduction.
 
 ## Remaining work to reach the decode megakernel targets
 
