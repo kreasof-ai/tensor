@@ -418,7 +418,18 @@ def _rename_buffers(prim_func, suffix):
         new_params.append(new_param)
         new_buffer_map[new_param] = new_buf
 
-    # Substitute param vars and buffers throughout the body.
+    # Also rename internally-allocated buffers (scratch/acc in SBlock.alloc_buffers)
+    # so two stages do not collide on a shared-memory buffer name (SSA violation).
+    def rename_alloc(buf):
+        new_data = tirx.Var(buf.name + suffix, buf.data.type_annotation)
+        new_buf = tirx.Buffer(
+            new_data, buf.dtype, buf.shape, buf.strides, buf.axis_separators,
+            buf.elem_offset, buf.name + suffix, buf.data_alignment,
+            buf.offset_factor, buf.buffer_type, buf.span,
+        )
+        buffer_map_repl[buf] = new_buf
+        return new_buf
+
     def sub_bufs(node):
         if isinstance(node, (tirx.BufferLoad, tirx.BufferStore)):
             buf = buffer_map_repl.get(node.buffer, node.buffer)
@@ -427,7 +438,22 @@ def _rename_buffers(prim_func, suffix):
             return tirx.BufferStore(buf, node.value, node.indices, node.predicate)
         return None
 
-    body = tirx.stmt_functor.ir_transform(prim_func.body, None, sub_bufs)
+    def rec_block_allocs(node):
+        if isinstance(node, tirx.SBlockRealize):
+            blk = node.block
+            new_allocs = tuple(rename_alloc(b) for b in blk.alloc_buffers)
+            new_block = tirx.SBlock(
+                blk.iter_vars, blk.reads, blk.writes, blk.name_hint, blk.body,
+                init=blk.init, alloc_buffers=new_allocs,
+                match_buffers=blk.match_buffers, annotations=blk.annotations,
+            )
+            return tirx.SBlockRealize(node.iter_values, node.predicate, new_block)
+        return None
+
+    # First rename alloc_buffers declarations, then rewrite buffer uses, then
+    # substitute the param vars.
+    body = tirx.stmt_functor.ir_transform(prim_func.body, None, rec_block_allocs)
+    body = tirx.stmt_functor.ir_transform(body, None, sub_bufs)
     body = tirx.stmt_functor.substitute(body, param_map)
     return tirx.PrimFunc(
         new_params, body, prim_func.ret_type, new_buffer_map, attrs=prim_func.attrs
