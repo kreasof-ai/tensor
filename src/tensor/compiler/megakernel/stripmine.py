@@ -13,8 +13,52 @@ share the persistent thread count (thread re-striding is a separate pass).
 
 from __future__ import annotations
 
+import hashlib
+import os
+
 import tvm
 from tvm import tirx
+
+# Cross-process cache of the tilelang device-emission parameter order for a
+# merged megakernel body. Deriving the order costs one ``tilelang.lower``; the
+# merged body is a pure function of the stage set, so the order is stable and
+# safe to reuse across processes/runs keyed by a structural hash of the body.
+# This eliminates the redundant double-lowering that otherwise dominates
+# megakernel build time (one trial lower here plus a second lower in tx.build).
+_PARAM_ORDER_CACHE = os.environ.get(
+    "TENSOR_MEGAKERNEL_CACHE", os.path.join(os.path.expanduser("~"), ".cache", "tensor", "megakernel")
+)
+
+
+def _param_order_cache_get(key):
+    if not _PARAM_ORDER_CACHE:
+        return None
+    try:
+        path = os.path.join(_PARAM_ORDER_CACHE, key + ".json")
+        if not os.path.exists(path):
+            return None
+        import json
+
+        with open(path) as handle:
+            return json.load(handle)
+    except Exception:
+        return None
+
+
+def _param_order_cache_put(key, names):
+    if not _PARAM_ORDER_CACHE or names is None:
+        return
+    try:
+        import json
+
+        os.makedirs(_PARAM_ORDER_CACHE, exist_ok=True)
+        path = os.path.join(_PARAM_ORDER_CACHE, key + ".json")
+        tmp = path + ".tmp"
+        with open(tmp, "w") as handle:
+            json.dump(names, handle)
+        os.replace(tmp, path)
+    except Exception:
+        pass
 
 
 def _outer_block_for(prim_func):
@@ -557,19 +601,25 @@ def _normalize_param_order(prim_func):
     to match the lowered order keeps ``device_signature`` consistent. Falls back
     to the input order when lowering is unavailable.
     """
-    try:
-        import tilelang
-        from tvm.target import Target
+    # The merged body determines the device-emission order; reuse it when we
+    # have already lowered this exact body in any prior process/run.
+    cache_key = hashlib.sha256(tvm.ir.save_json(prim_func).encode()).hexdigest()[:32]
+    lowered_names = _param_order_cache_get(cache_key)
+    if lowered_names is None:
+        try:
+            import tilelang
+            from tvm.target import Target
 
-        resolved = Target({"kind": "cuda", "arch": "sm_89"})
-        with tilelang.transform.PassContext(opt_level=3), resolved:
-            lowered = tilelang.lower(
-                prim_func, target=resolved, enable_device_compile=False
-            )
-        fn = list(lowered.device_mod.functions.values())[0]
-        lowered_names = [str(p.name) for p in fn.params]
-    except Exception:
-        return prim_func
+            resolved = Target({"kind": "cuda", "arch": "sm_89"})
+            with tilelang.transform.PassContext(opt_level=3), resolved:
+                lowered = tilelang.lower(
+                    prim_func, target=resolved, enable_device_compile=False
+                )
+            fn = list(lowered.device_mod.functions.values())[0]
+            lowered_names = [str(p.name) for p in fn.params]
+        except Exception:
+            return prim_func
+        _param_order_cache_put(cache_key, lowered_names)
 
     # Map buffer.data.name -> (param, buffer); order params by the lowered order.
     by_data = {}
