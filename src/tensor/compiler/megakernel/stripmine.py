@@ -379,3 +379,124 @@ def merge_stages_persistent(prim_funcs, *, num_ctas):
         buffer_map,
         attrs=prim_funcs[0].attrs,
     )
+
+
+def _rename_buffers(prim_func, suffix):
+    """Rename every buffer (and its param) in ``prim_func`` with ``suffix``.
+
+    Decode kernel templates reuse generic buffer names (``x``, ``out``, ``w``),
+    so merging two stages collides on those names. Suffixing each stage's
+    buffers makes the merged kernel expose every stage's buffers distinctly;
+    the caller wires chained buffers by passing one tensor for aliased params.
+    """
+    # Build new buffers (name + suffix, fresh data var) and a var->new_param
+    # mapping. TileLang lowering names each CUDA parameter from buffer.data, so
+    # the data var must carry the suffixed name too.
+    new_params, new_buffer_map, param_map, buffer_map_repl = [], {}, {}, {}
+    for p in prim_func.params:
+        buf = prim_func.buffer_map.get(p)
+        if buf is None:
+            new_params.append(p)
+            continue
+        new_data = tirx.Var(buf.name + suffix, buf.data.type_annotation)
+        new_buf = tirx.Buffer(
+            new_data,
+            buf.dtype,
+            buf.shape,
+            buf.strides,
+            buf.axis_separators,
+            buf.elem_offset,
+            buf.name + suffix,
+            buf.data_alignment,
+            buf.offset_factor,
+            buf.buffer_type,
+            buf.span,
+        )
+        new_param = tirx.Var(p.name + suffix, p.dtype)
+        param_map[p] = new_param
+        buffer_map_repl[buf] = new_buf
+        new_params.append(new_param)
+        new_buffer_map[new_param] = new_buf
+
+    # Substitute param vars and buffers throughout the body.
+    def sub_bufs(node):
+        if isinstance(node, (tirx.BufferLoad, tirx.BufferStore)):
+            buf = buffer_map_repl.get(node.buffer, node.buffer)
+            if isinstance(node, tirx.BufferLoad):
+                return tirx.BufferLoad(buf, node.indices, node.predicate)
+            return tirx.BufferStore(buf, node.value, node.indices, node.predicate)
+        return None
+
+    body = tirx.stmt_functor.ir_transform(prim_func.body, None, sub_bufs)
+    body = tirx.stmt_functor.substitute(body, param_map)
+    return tirx.PrimFunc(
+        new_params, body, prim_func.ret_type, new_buffer_map, attrs=prim_func.attrs
+    )
+
+
+def build_megakernel(prim_funcs, *, num_ctas, threads):
+    """Fuse ``prim_funcs`` (any per-stage thread count) into one persistent
+    megakernel over ``num_ctas`` CTAs × ``threads`` threads.
+
+    Each stage's buffers are renamed with a stage suffix (so generic template
+    names do not collide), then re-strided to the common ``threads`` count
+    (guarding narrower stages), then merged into the persistent launch. Returns
+    ``None`` when any stage cannot be re-strided or strip-mined.
+    """
+    prepared = []
+    for idx, pf in enumerate(prim_funcs):
+        renamed = _rename_buffers(pf, f"_s{idx}")
+        rs = restride_threads(renamed, target_threads=threads)
+        if rs is None:
+            return None
+        prepared.append(rs)
+    merged = merge_stages_persistent(prepared, num_ctas=num_ctas)
+    return _normalize_param_order(merged) if merged is not None else None
+
+
+def _normalize_param_order(prim_func):
+    """Reorder ``prim_func.params``/``buffer_map`` to tilelang's emission order.
+
+    TileLang lowering derives the CUDA device-function parameter order from the
+    buffer ``data`` vars in its own canonical order, which does not match the
+    union order produced by merging. Rebuilding the PrimFunc with params sorted
+    to match the lowered order keeps ``device_signature`` consistent. Falls back
+    to the input order when lowering is unavailable.
+    """
+    try:
+        import tilelang
+        from tvm.target import Target
+
+        resolved = Target({"kind": "cuda", "arch": "sm_89"})
+        with tilelang.transform.PassContext(opt_level=3), resolved:
+            lowered = tilelang.lower(
+                prim_func, target=resolved, enable_device_compile=False
+            )
+        fn = list(lowered.device_mod.functions.values())[0]
+        lowered_names = [str(p.name) for p in fn.params]
+    except Exception:
+        return prim_func
+
+    # Map buffer.data.name -> (param, buffer); order params by the lowered order.
+    by_data = {}
+    for p in prim_func.params:
+        buf = prim_func.buffer_map.get(p)
+        if buf is not None:
+            by_data[str(buf.data.name)] = (p, buf)
+    params, buffer_map = [], {}
+    seen = set()
+    for name in lowered_names:
+        if name in by_data and name not in seen:
+            seen.add(name)
+            p, buf = by_data[name]
+            params.append(p)
+            buffer_map[p] = buf
+    # Append any params tilelang dropped (shouldn't happen, but stay total).
+    for p in prim_func.params:
+        if p not in buffer_map:
+            params.append(p)
+            if p in prim_func.buffer_map:
+                buffer_map[p] = prim_func.buffer_map[p]
+    return tirx.PrimFunc(
+        params, prim_func.body, prim_func.ret_type, buffer_map, attrs=prim_func.attrs
+    )
