@@ -1,0 +1,60 @@
+"""Virtual-grid strip-mining for the §6 persistent megakernel.
+
+Rewrites a kernel's block-index For into a persistent virtual-block loop so a
+fixed physical grid of ``num_ctas`` CTAs covers the stage's original grid:
+
+    For(bx, 0, grid)                    ->    For(vb, physical_bid, grid, num_ctas)
+
+with every use of ``bx`` in the body rebound to ``vb``. Only the outermost
+PARALLEL block-index For is strip-mined; serial reduction loops are untouched
+(manual §7 bitwise-reduction gate). This first pass requires all stages to
+share the persistent thread count (thread re-striding is a separate pass).
+"""
+
+from __future__ import annotations
+
+import tvm
+from tvm import tirx
+
+
+def _outer_block_for(prim_func):
+    """The outermost For bound to ``blockIdx.*``, else None."""
+    realize = prim_func.body
+    if not isinstance(realize, tirx.SBlockRealize):
+        return None
+    node = realize.block.body
+    if not isinstance(node, tirx.For):
+        return None
+    return node if "blockIdx" in str(node.thread_binding) else None
+
+
+def strip_mine_grid(prim_func, *, num_ctas, cta_var):
+    """Rewrite the outer block For into a persistent virtual-block loop.
+
+    ``num_ctas`` is the fixed physical grid size; ``cta_var`` is a Var bound to
+    the physical block index (``blockIdx.x``) by the enclosing persistent
+    launch. Returns a new PrimFunc whose block loop runs the virtual blocks
+    ``cta_var, cta_var + num_ctas, ...`` up to the original extent, with the
+    original loop var replaced by the virtual index throughout the body.
+    Returns ``None`` when the kernel is not a simple single-block-axis launch.
+    """
+    outer = _outer_block_for(prim_func)
+    if outer is None or not isinstance(outer.extent, tirx.IntImm):
+        return None
+
+    loop_var = outer.loop_var
+    extent = int(outer.extent)
+    i = tirx.Var(loop_var.name + "_i", loop_var.dtype)
+
+    # Every use of the original block var becomes cta_var + i * num_ctas.
+    virtual_index = cta_var + i * tirx.IntImm(loop_var.dtype, num_ctas)
+    new_body = tirx.stmt_functor.substitute(outer.body, {loop_var: virtual_index})
+
+    # Guard virtual blocks that overshoot the original grid (extent % num_ctas).
+    guarded = tirx.IfThenElse(virtual_index < extent, new_body, None)
+
+    # Persistent loop: for i in [0, ceildiv(extent, num_ctas)) serially. Each
+    # CTA runs virtual blocks cta_var, cta_var + num_ctas, ... covering the grid.
+    trips = (extent + num_ctas - 1) // num_ctas
+    virtual_loop = tirx.For(i, 0, trips, tirx.ForKind.SERIAL, guarded)
+    return virtual_loop
