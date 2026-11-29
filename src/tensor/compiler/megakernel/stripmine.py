@@ -30,7 +30,14 @@ _PARAM_ORDER_CACHE = os.environ.get(
 )
 
 
-def _param_order_cache_get(key):
+def _lowered_cache_get(key):
+    """Read the cached trial-lower record for a merged body hash.
+
+    The record schema is versioned: ``{"schema": 2, "param_order": [...],
+    "cuda": ..., "device_mod": ...}``. A legacy order-only record (a bare list
+    of names) is returned as ``{"param_order": [...]}`` without lowered source,
+    which simply triggers a fresh trial lower on the artifact fast path.
+    """
     if not _PARAM_ORDER_CACHE:
         return None
     try:
@@ -40,13 +47,18 @@ def _param_order_cache_get(key):
         import json
 
         with open(path) as handle:
-            return json.load(handle)
+            record = json.load(handle)
+        if isinstance(record, list):
+            return {"param_order": record}
+        if isinstance(record, dict) and isinstance(record.get("param_order"), list):
+            return record
+        return None
     except Exception:
         return None
 
 
-def _param_order_cache_put(key, names):
-    if not _PARAM_ORDER_CACHE or names is None:
+def _lowered_cache_put(key, record):
+    if not _PARAM_ORDER_CACHE or not isinstance(record, dict):
         return
     try:
         import json
@@ -55,10 +67,54 @@ def _param_order_cache_put(key, names):
         path = os.path.join(_PARAM_ORDER_CACHE, key + ".json")
         tmp = path + ".tmp"
         with open(tmp, "w") as handle:
-            json.dump(names, handle)
+            json.dump(record, handle)
         os.replace(tmp, path)
     except Exception:
         pass
+
+
+def _trial_lower(prim_func, target):
+    """Lower ``prim_func`` once for param order, CUDA source and device module.
+
+    The merged body is a pure function of the stage set, so the trial-lower
+    result is stable and safe to reuse across processes keyed by a structural
+    hash of the body. This eliminates the redundant double-lowering that
+    otherwise dominates megakernel build time (one trial lower here plus a
+    second lower in ``tx.build``). Returns ``None`` when lowering fails.
+    """
+    cache_key = hashlib.sha256(tvm.ir.save_json(prim_func).encode()).hexdigest()[:32]
+    record = _lowered_cache_get(cache_key)
+    if record is None or "cuda" not in record or "device_mod" not in record:
+        try:
+            import tilelang
+            from tvm.target import Target
+
+            resolved = Target({"kind": "cuda", "arch": target})
+            with tilelang.transform.PassContext(opt_level=3), resolved:
+                lowered = tilelang.lower(
+                    prim_func, target=resolved, enable_device_compile=False
+                )
+            record = {
+                "schema": 2,
+                "target": target,
+                "param_order": [
+                    str(p.name)
+                    for p in list(lowered.device_mod.functions.values())[0].params
+                ],
+                "cuda": str(lowered.kernel_source),
+                "device_mod": tvm.ir.save_json(lowered.device_mod),
+            }
+        except Exception:
+            return cache_key, None
+        _lowered_cache_put(cache_key, record)
+    if record.get("target") != target:
+        # A record lowered for a different SM arch is not reusable.
+        return cache_key, None
+    try:
+        device_mod = tvm.ir.load_json(record["device_mod"])
+    except Exception:
+        return cache_key, None
+    return cache_key, (record["param_order"], record["cuda"], device_mod)
 
 
 def _outer_block_for(prim_func):
@@ -572,7 +628,7 @@ def _rename_buffers(prim_func, suffix):
     )
 
 
-def build_megakernel(prim_funcs, *, num_ctas, threads):
+def build_megakernel(prim_funcs, *, num_ctas, threads, target="sm_89"):
     """Fuse ``prim_funcs`` (any per-stage thread count) into one persistent
     megakernel over ``num_ctas`` CTAs × ``threads`` threads.
 
@@ -589,10 +645,69 @@ def build_megakernel(prim_funcs, *, num_ctas, threads):
             return None
         prepared.append(rs)
     merged = merge_stages_persistent(prepared, num_ctas=num_ctas)
-    return _normalize_param_order(merged) if merged is not None else None
+    return _normalize_param_order(merged, target=target) if merged is not None else None
 
 
-def _normalize_param_order(prim_func):
+def build_megakernel_artifact(
+    prim_funcs,
+    *,
+    num_ctas,
+    threads,
+    target,
+    cache_dir,
+    out_path,
+    outputs=None,
+    compiler=None,
+    nvcc=None,
+    nvrtc_home=None,
+):
+    """Build a fused megakernel ``.tbin`` directly from stage PrimFuncs.
+
+    Merges ``prim_funcs`` via :func:`build_megakernel` — reusing the trial
+    ``tilelang.lower`` that normalization already performs — then produces the
+    artifact through the same post-lowering steps as the CUDA backend
+    (``device_signature``, NVRTC/nvcc cubin compile behind the same content
+    cache key, manifest assembly, zip writing) WITHOUT lowering the merged
+    body a second time. The trial lower's device module and CUDA source feed
+    the backend, so a warm body-hash cache builds reduction-heavy megakernels
+    in seconds instead of re-lowering for minutes.
+
+    Returns the same result dict as ``tensor.build`` (including ``outputs``
+    and ``gpu_execution``); the caller wires the launch arguments.
+    """
+    import tilelang  # noqa: F401 — ensure the bundled TVM is importable first
+
+    merged = build_megakernel(prim_funcs, num_ctas=num_ctas, threads=threads,
+                              target=target)
+    if merged is None:
+        from tensor.compiler.errors import BuildError
+
+        raise BuildError("megakernel merge failed: a stage cannot be strip-mined")
+    # The trial lower runs on the param-normalized PrimFunc so the reused
+    # device module and CUDA source match the artifact's emission order.
+    _, trial = _trial_lower(merged, target)
+    if trial is None:
+        from tensor.compiler.errors import BuildError
+
+        raise BuildError(f"megakernel trial lowering failed for target {target}")
+    _, cuda_source, device_mod = trial
+    from tensor.compiler.cuda.build import build_megakernel_from_lowered
+
+    return build_megakernel_from_lowered(
+        merged,
+        device_mod,
+        cuda_source,
+        out_path,
+        target=target,
+        cache_dir=cache_dir,
+        outputs=outputs,
+        compiler=compiler,
+        nvcc=nvcc,
+        nvrtc_home=nvrtc_home,
+    )
+
+
+def _normalize_param_order(prim_func, *, target="sm_89"):
     """Reorder ``prim_func.params``/``buffer_map`` to tilelang's emission order.
 
     TileLang lowering derives the CUDA device-function parameter order from the
@@ -603,23 +718,10 @@ def _normalize_param_order(prim_func):
     """
     # The merged body determines the device-emission order; reuse it when we
     # have already lowered this exact body in any prior process/run.
-    cache_key = hashlib.sha256(tvm.ir.save_json(prim_func).encode()).hexdigest()[:32]
-    lowered_names = _param_order_cache_get(cache_key)
-    if lowered_names is None:
-        try:
-            import tilelang
-            from tvm.target import Target
-
-            resolved = Target({"kind": "cuda", "arch": "sm_89"})
-            with tilelang.transform.PassContext(opt_level=3), resolved:
-                lowered = tilelang.lower(
-                    prim_func, target=resolved, enable_device_compile=False
-                )
-            fn = list(lowered.device_mod.functions.values())[0]
-            lowered_names = [str(p.name) for p in fn.params]
-        except Exception:
-            return prim_func
-        _param_order_cache_put(cache_key, lowered_names)
+    _, trial = _trial_lower(prim_func, target)
+    if trial is None:
+        return prim_func
+    lowered_names = trial[0]
 
     # Map buffer.data.name -> (param, buffer); order params by the lowered order.
     by_data = {}
