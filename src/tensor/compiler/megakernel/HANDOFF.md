@@ -53,22 +53,51 @@ The three sub-mechanisms, all proven:
 3. `merge_stages_persistent` — sequence freshened+strip-mined bodies with
    `tvm_storage_sync("shared")` barriers; union params/buffer_map/attrs.
 
+## Heterogeneous megakernel — WORKING + BIT-CORRECT (2026-11-29, complete §6 core)
+
+`build_megakernel(prim_funcs, num_ctas=N, threads=T)` fuses N stages of ANY
+thread count into one persistent N-CTA × T-thread megakernel that lowers
+through tilelang and is **bit-correct**. Proven end-to-end on sm_89:
+- `scale2`(128thr, tmp=x*2) chained to `addz`(256thr, out=tmp+z), fused with a
+  shared barrier → bitwise-identical to sequential execution (max diff 0.0).
+- The barrier correctly orders the cross-thread-count producer→consumer dep.
+
+The five sub-mechanisms, all in `stripmine.py`, all proven:
+1. `make_persistent` — strip-mine one kernel to a persistent grid (bit-correct).
+2. `_freshen` — alpha-rename For/Bind binding sites (`tirx.substitute` cannot).
+3. `restride_threads` — widen a t-thread stage to T threads, guard `tx < t`
+   (bit-correct: rms 64→256 identical).
+4. `_rename_buffers` — suffix each stage's buffers AND their `data` vars
+   (tilelang names CUDA params from `buffer.data`, so generic template names
+   like `x`/`out` must be suffixed to avoid collisions).
+5. `merge_stages_persistent` + `_normalize_param_order` — sequence freshened,
+   strip-mined, renamed bodies with `tvm_storage_sync("shared")` barriers, and
+   reorder params to tilelang's emission order (learned via a trial lowering).
+
+## Decode-stream fusion potential (from decode-b1-t1 phase)
+
+2872 calls; 1682 are fusable elementwise/norm (add/rms/mtp_cast/concat/head_gate/
+message_blend/projected_head_norm/normalized_block_mix/residual_short_conv).
+Fusing the 577 maximal consecutive-fusable runs into one megakernel each reduces
+the decode kernel count 2872 → 1767 (~38%). 289 runs have length>=2 (1394 calls).
+This is BEFORE the larger win of keeping intermediates CTA-local (shared/reg)
+instead of round-tripping global memory.
+
 ## Remaining work to reach the decode megakernel
 
-1. **Thread re-striding.** The merge requires all stages to share one thread
-   count; decode mixes 64/128/256-thread kernels. Add a pass that runs a
-   `t`-thread stage at the persistent `T_max` count (guard `tx < t`, or
-   re-stride work) so heterogeneous stages fuse. This unlocks fusing the
-   elementwise/norm chains (rms/mtp_cast/normalized_block_mix/concat/add) that
-   sit between the GEMMs.
-2. **Buffer wiring / producer-consumer aliasing.** The merge currently unions
-   params, so a chained buffer appears as two params (producer's out, consumer's
-   in). Alias the consumer's input param to the producer's output param so the
-   intermediate stays in one buffer (and ideally in shared memory, not global).
-3. **Shared-memory staging.** For CTA_LOCAL producer→consumer edges, stage the
+1. **akas integration (the big one).** Extract the decode op sequence with
+   buffer wiring from the phase `forward.calls` (each call's `arguments` list
+   names model buffers; producer→consumer = output buffer appearing in a later
+   call's inputs). Group fusable runs, `build_megakernel` each, and replace the
+   group in the decode graph. This is `akas/compilation/policy.py` work.
+2. **Shared-memory staging.** For CTA_LOCAL producer→consumer edges, stage the
    intermediate in shared memory (union byte array, `max_i L(s_i)`) instead of
-   global — this is the actual decode win (eliminates global round-trips; decode
-   is already a captured CUDA graph, so launch overhead is NOT the target).
+   global — the actual decode win (decode is a captured CUDA graph, so launch
+   overhead is NOT the target; eliminating global round-trips + fixed per-kernel
+   GPU cost is).
+3. **Producer-consumer buffer aliasing.** Alias a consumer's input param to its
+   producer's output param so the intermediate shares one buffer (precursor to
+   keeping it in shared memory).
 4. **Cross-CTA mailbox sync** for attention (split-KV window_merge) and MoE
    (data-dependent routing) — unified coherent L2 on sm_89 → in-kernel L2
    mailbox / grid_sync (manual §7 table).
