@@ -198,6 +198,84 @@ def make_persistent(prim_func, *, num_ctas):
     )
 
 
+def restride_threads(prim_func, *, target_threads):
+    """Re-stride a kernel's ``threadIdx.x`` For to ``target_threads``.
+
+    If the kernel's ``tx`` extent ``t`` is already ``target_threads`` the
+    PrimFunc is returned unchanged. If ``t < target_threads`` the ``tx`` For is
+    widened to ``target_threads`` and its body guarded with ``tx < t`` so the
+    extra threads idle — bit-correct, and lets heterogeneous-thread stages fuse
+    into one persistent launch. Returns ``None`` when ``t > target_threads``
+    (widening would drop work) or there is no ``threadIdx.x`` For.
+    """
+    def _find_tx(node):
+        if isinstance(node, tirx.For) and "threadIdx.x" in str(node.thread_binding):
+            return node
+        for attr in ("body", "block"):
+            child = getattr(node, attr, None)
+            if isinstance(child, tirx.SBlock):
+                child = child.body
+            if child is not None:
+                found = _find_tx(child)
+                if found is not None:
+                    return found
+        return None
+
+    tx_for = _find_tx(prim_func.body)
+    if tx_for is None or not isinstance(tx_for.extent, tirx.IntImm):
+        return None
+    t = int(tx_for.extent)
+    if t == target_threads:
+        return prim_func
+    if t > target_threads:
+        return None
+
+    tx_var = tx_for.loop_var
+    guard = tx_var < t
+
+    def rec(node):
+        if isinstance(node, tirx.For) and "threadIdx.x" in str(node.thread_binding):
+            return tirx.For(
+                node.loop_var,
+                node.min,
+                target_threads,
+                node.kind,
+                tirx.IfThenElse(guard, rec(node.body), None),
+                thread_binding=node.thread_binding,
+                annotations=node.annotations,
+            )
+        if isinstance(node, tirx.For):
+            return tirx.For(
+                node.loop_var, node.min, node.extent, node.kind, rec(node.body),
+                thread_binding=node.thread_binding, annotations=node.annotations,
+            )
+        if isinstance(node, tirx.SBlockRealize):
+            blk = node.block
+            new_block = tirx.SBlock(
+                blk.iter_vars, blk.reads, blk.writes, blk.name_hint, rec(blk.body),
+                init=blk.init, alloc_buffers=blk.alloc_buffers,
+                match_buffers=blk.match_buffers, annotations=blk.annotations,
+            )
+            return tirx.SBlockRealize(node.iter_values, node.predicate, new_block)
+        if isinstance(node, tirx.SeqStmt):
+            return tirx.SeqStmt([rec(s) for s in node])
+        if isinstance(node, tirx.IfThenElse):
+            return tirx.IfThenElse(
+                node.condition, rec(node.then_case),
+                rec(node.else_case) if node.else_case is not None else None,
+            )
+        return node
+
+    new_body = rec(prim_func.body)
+    return tirx.PrimFunc(
+        prim_func.params,
+        new_body,
+        prim_func.ret_type,
+        prim_func.buffer_map,
+        attrs=prim_func.attrs,
+    )
+
+
 def _storage_sync():
     return tirx.Evaluate(
         tirx.Call(

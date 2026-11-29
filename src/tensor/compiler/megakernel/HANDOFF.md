@@ -38,24 +38,50 @@ preserving params, ret_type, buffer_map, and attrs. **Validated bit-correct:**
 the original 9-CTA `add` kernel and its persistent 9-CTA strip-mined copy
 produce bitwise-identical output on sm_89 (max abs diff 0.0, torch.equal True).
 
-## The remaining hard core
+## Multi-stage persistent merge — WORKING + BIT-CORRECT (2026-11-29)
 
-1. **Thread re-striding / multi-thread-count stages.** `make_persistent` keeps
-   each stage's own thread For, so stages written for 64/128 threads can be
-   strip-mined at their own count and sequenced. For tighter packing, add
-   re-striding to run all stages at one persistent thread count.
-2. **Multi-stage merge (the actual decode win).** `transform.merge_pair`
-   sequences a consumer's body after the producer's with a shared barrier, but
-   requires identical launch shapes. The megakernel path: strip-mine every
-   stage to the SAME persistent grid (e.g. 256 CTAs), then `merge_pair` the
-   strip-mined stages so their launches match. Extend to N stages.
-3. **Shared-memory union across stages** (map each stage's `shared` allocs onto
-   one union byte array, `max_i L(s_i)` not `sum_i`).
+`merge_stages_persistent(prim_funcs, num_ctas=N)` fuses N stages into one
+persistent N-CTA launch, lowered through tilelang. Validated end-to-end on
+sm_89: a chained `out1=x+y; out2=out1+z` fused kernel produces **bitwise
+identical** output to the sequential computation (max abs diff 0.0, no NaNs) —
+the shared-memory barrier correctly orders stage 2 after stage 1's writes.
+
+The three sub-mechanisms, all proven:
+1. `make_persistent` — strip-mine one kernel to a persistent grid (bit-correct).
+2. `_freshen` — alpha-rename each stage's bound vars (For/Bind binding sites;
+   `tirx.substitute` alone cannot rename bindings, this was the merge blocker).
+3. `merge_stages_persistent` — sequence freshened+strip-mined bodies with
+   `tvm_storage_sync("shared")` barriers; union params/buffer_map/attrs.
+
+## Remaining work to reach the decode megakernel
+
+1. **Thread re-striding.** The merge requires all stages to share one thread
+   count; decode mixes 64/128/256-thread kernels. Add a pass that runs a
+   `t`-thread stage at the persistent `T_max` count (guard `tx < t`, or
+   re-stride work) so heterogeneous stages fuse. This unlocks fusing the
+   elementwise/norm chains (rms/mtp_cast/normalized_block_mix/concat/add) that
+   sit between the GEMMs.
+2. **Buffer wiring / producer-consumer aliasing.** The merge currently unions
+   params, so a chained buffer appears as two params (producer's out, consumer's
+   in). Alias the consumer's input param to the producer's output param so the
+   intermediate stays in one buffer (and ideally in shared memory, not global).
+3. **Shared-memory staging.** For CTA_LOCAL producer→consumer edges, stage the
+   intermediate in shared memory (union byte array, `max_i L(s_i)`) instead of
+   global — this is the actual decode win (eliminates global round-trips; decode
+   is already a captured CUDA graph, so launch overhead is NOT the target).
 4. **Cross-CTA mailbox sync** for attention (split-KV window_merge) and MoE
-   (data-dependent routing) — the CROSS_CTA cases (unified coherent L2 on
-   sm_89 → in-kernel L2 mailbox / grid_sync per the manual §7 table).
+   (data-dependent routing) — unified coherent L2 on sm_89 → in-kernel L2
+   mailbox / grid_sync (manual §7 table).
 5. **DP cut-point integration** into `akas/compilation/policy.py`, then
    end-to-end stream A/B qualification of the decode megakernel vs vLLM.
+
+## Strategy note (from decode-gap-analysis.md)
+
+Decode is a captured CUDA graph — per-launch CPU overhead is already amortized.
+The megakernel win is **eliminating intermediate global-memory round-trips and
+fixed per-kernel GPU cost** (occupancy ramp, tail effect) across the ~2872 tiny
+decode kernels, NOT launch overhead. Fusion must keep intermediates CTA-local
+(registers/shared) to pay off.
 
 Sub-parts still to build (per DESIGN.md):
 1. Persistent-kernel IR assembly that passes tilelang lowering (the blocker).
