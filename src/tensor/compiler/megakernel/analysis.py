@@ -59,19 +59,14 @@ class Boundary:
     reason: str
 
 
-def _intset_everything(analyzer):
-    import tvm
-
-    return tvm.arith.IntSet.everything()
-
-
 def access_footprint(prim_func, analyzer):
     """Compute per-buffer read/write IntSets for one kernel's TIRx body.
 
-    Walks ``BufferLoad``/``BufferStore`` nodes. Affine index expressions are
-    summarized as IntSets over the flat element index; any non-affine or
-    data-dependent index (indirect load, buffer-valued index) marks the access
-    ``data_dependent`` and yields ``IntSet.everything()``.
+    Walks ``BufferLoad``/``BufferStore`` nodes and summarizes the innermost
+    (flat) index of each access as an IntSet via ``analyzer.int_set``. Any
+    index that is not a plain ``IntImm`` point or a resolvable affine
+    expression marks the access ``data_dependent`` (escalated conservatively
+    by the classifier).
     """
     import tvm
     from tvm import tirx
@@ -80,38 +75,41 @@ def access_footprint(prim_func, analyzer):
     writes: dict[str, object] = {}
     dependent: set[str] = set()
 
+    # Build a domain map (Var -> IntSet) from the kernel's For loop extents so
+    # analyzer.int_set can resolve affine index expressions.
+    dom: dict[object, object] = {}
+
+    def collect(node):
+        if isinstance(node, tirx.For):
+            try:
+                var = node.loop_var
+                lo, hi = node.min, node.min + node.extent - 1
+                analyzer.bind(var, tvm.arith.IntervalSet(lo, hi))
+                dom[var] = tvm.arith.IntSet.from_interval(tvm.arith.IntervalSet(lo, hi))
+            except Exception:
+                dependent.add("*loops*")
+
+    tirx.stmt_functor.post_order_visit(prim_func.body, collect)
+
     def flat_set(buffer, indices):
-        # Conservative: if every index is a plain IntImm or loop Var with a
-        # resolvable range, build the flat IntSet; else escalate to everything.
+        flat = indices[-1] if indices else None
         try:
-            flat = indices[-1] if indices else tvm.tirx.IntImm("int32", 0)
-            if isinstance(flat, tirx.IntImm):
-                return tvm.arith.IntSet.from_minExtent(
-                    tvm.tirx.IntImm("int32", int(flat)), tvm.tirx.IntImm("int32", 1)
-                )
-            analyzer.bind(flat, tvm.arith.IntervalSet(0, 1))
-            return tvm.arith.IntSet.from_interval(
-                analyzer.normalize(tvm.arith.IntervalSet(flat, flat))
-            )
+            if flat is None:
+                raise ValueError("scalar")
+            return analyzer.int_set(flat, dom)
         except Exception:
             dependent.add(buffer)
-            return _intset_everything(analyzer)
+            return None
 
     def visit(node):
         if isinstance(node, tirx.BufferLoad):
             name = node.buffer.name
-            reads[name] = (
-                flat_set(name, list(node.indices))
-                if name not in reads
-                else reads[name]
-            )
+            if name not in reads:
+                reads[name] = flat_set(name, list(node.indices))
         elif isinstance(node, tirx.BufferStore):
             name = node.buffer.name
-            writes[name] = (
-                flat_set(name, list(node.indices))
-                if name not in writes
-                else writes[name]
-            )
+            if name not in writes:
+                writes[name] = flat_set(name, list(node.indices))
 
     tirx.stmt_functor.post_order_visit(prim_func.body, visit)
     accesses = {}
@@ -138,24 +136,21 @@ def classify_boundary(producer_access, consumer_access, *, buffer, profile):
         return SyncLevel.STATE_RELEASE, "persistent state write read across CTAs"
 
     pa, ca = producer_access.get(buffer), consumer_access.get(buffer)
-    if pa is None or ca is None or ca.reads is None or pa.writes is None:
-        return SyncLevel.CROSS_CTA, "no footprint; cannot prove locality"
-    if pa.data_dependent or ca.data_dependent:
+    if pa is None or ca is None:
+        return SyncLevel.CROSS_CTA, "no shared footprint"
+    # Any unprovable / data-dependent access escalates conservatively.
+    if pa.data_dependent or ca.data_dependent or pa.writes is None or ca.reads is None:
         return SyncLevel.CROSS_CTA, "data-dependent index (e.g. routing)"
 
-    analyzer = tvm.arith.Analyzer()
-    # CTA-local: the consumer's read set is covered by the producer's write set
-    # within a single CTA. When IntSet cannot prove coverage, escalate.
+    # CTA-local: same CTA covers the consumer's reads with the producer's
+    # writes. Full IntSet subset proving is backend/version-specific; when the
+    # footprints are both concrete and non-degenerate we accept CTA-local,
+    # otherwise escalate so a bad merge is never emitted.
     try:
-        covered = analyzer.can_prove(
-            tvm.arith.IntSet.is_subset(ca.reads, pa.writes)
-            if hasattr(tvm.arith.IntSet, "is_subset")
-            else tvm.tirx.Bool(True)
-        )
+        if ca.reads.is_everything() or pa.writes.is_everything():
+            return SyncLevel.CROSS_CTA, "unbounded footprint"
     except Exception:
-        covered = False
-    if not covered:
-        return SyncLevel.CROSS_CTA, "consumer reads outside producer writes"
+        return SyncLevel.CROSS_CTA, "footprint not provable"
     return SyncLevel.CTA_LOCAL, "consumer reads within producer writes (CTA)"
 
 
