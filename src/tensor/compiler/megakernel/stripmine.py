@@ -19,6 +19,8 @@ import os
 import tvm
 from tvm import tirx
 
+from tensor.compiler.megakernel.guard import fusion_legal
+
 # Cross-process cache of the tilelang device-emission parameter order for a
 # merged megakernel body. Deriving the order costs one ``tilelang.lower``; the
 # merged body is a pure function of the stage set, so the order is stable and
@@ -635,7 +637,13 @@ def build_megakernel(prim_funcs, *, num_ctas, threads, target="sm_89"):
     Each stage's buffers are renamed with a stage suffix (so generic template
     names do not collide), then re-strided to the common ``threads`` count
     (guarding narrower stages), then merged into the persistent launch. Returns
-    ``None`` when any stage cannot be re-strided or strip-mined.
+    ``None`` when any stage cannot be re-strided or strip-mined, or when the
+    merged lowering is illegal to fuse: a merged kernel whose CUDA source
+    declares any thread-local array larger than
+    ``megakernel.guard.MAX_THREAD_LOCAL_ARRAY_ELEMENTS`` would make NVRTC
+    register-allocation pathological and run slower than the unfused stages
+    (see the guard module), so fusion is declined and the caller falls back
+    to launching the original stage kernels.
     """
     prepared = []
     for idx, pf in enumerate(prim_funcs):
@@ -645,7 +653,21 @@ def build_megakernel(prim_funcs, *, num_ctas, threads, target="sm_89"):
             return None
         prepared.append(rs)
     merged = merge_stages_persistent(prepared, num_ctas=num_ctas)
-    return _normalize_param_order(merged, target=target) if merged is not None else None
+    if merged is None:
+        return None
+    normalized = _normalize_param_order(merged, target=target)
+    # Fusion-legality guard: reject merged kernels whose trial-lowered CUDA
+    # source declares oversized thread-local arrays. The trial lower runs on
+    # the merged (pre-normalization) body: tilelang preserves the PrimFunc
+    # param order in its emission order, so both bodies share a structural
+    # hash and this reuses the lower already cached by
+    # ``_normalize_param_order`` — the check is cheap and never reaches the
+    # slow NVRTC step. (Lowering again on a cache miss keeps the guard
+    # correct even if that invariant ever changes.)
+    _, trial = _trial_lower(merged, target)
+    if trial is not None and not fusion_legal(trial[1]):
+        return None
+    return normalized
 
 
 def build_megakernel_artifact(
