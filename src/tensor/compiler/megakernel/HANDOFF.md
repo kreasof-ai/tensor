@@ -56,23 +56,31 @@ The three sub-mechanisms, all proven:
 ## Heterogeneous megakernel — WORKING + BIT-CORRECT (2026-11-29, complete §6 core)
 
 `build_megakernel(prim_funcs, num_ctas=N, threads=T)` fuses N stages of ANY
-thread count into one persistent N-CTA × T-thread megakernel that lowers
-through tilelang and is **bit-correct**. Proven end-to-end on sm_89:
-- `scale2`(128thr, tmp=x*2) chained to `addz`(256thr, out=tmp+z), fused with a
-  shared barrier → bitwise-identical to sequential execution (max diff 0.0).
-- The barrier correctly orders the cross-thread-count producer→consumer dep.
+thread count and ANY grid shape (1D or 2D) into one persistent N-CTA × T-thread
+megakernel that lowers through tilelang and is **bit-correct**. Validated on
+sm_89 against standalone kernels:
 
-The five sub-mechanisms, all in `stripmine.py`, all proven:
-1. `make_persistent` — strip-mine one kernel to a persistent grid (bit-correct).
+- **Chained cross-thread-count**: scale2(128thr)→addz(256thr) fused → bitwise
+  identical (max diff 0.0); the barrier orders the producer→consumer dep.
+- **Shared-memory reductions**: two rms calls (scratch/acc reductions) fused →
+  bitwise identical to two single launches (allocated buffers renamed per stage).
+- **2D grids**: mtp_cast (bx=1,by=12) persistent → bitwise identical (fresh cta
+  var avoids the self-reference collapse).
+- **4-op heterogeneous**: mtp_cast(2D) + head_gate + add + concatenate fused →
+  ALL bitwise identical to standalone (max diff 0.0, no NaNs).
+
+The six sub-mechanisms, all in `stripmine.py`, all proven bit-correct:
+1. `make_persistent` / `_flatten_strip_mine` — strip-mine a 1D or 2D grid to a
+   persistent loop (linearize bid=bx*gy+by, reconstruct axes from a FRESH cta
+   var — using the original block var self-references and collapses).
 2. `_freshen` — alpha-rename For/Bind binding sites (`tirx.substitute` cannot).
-3. `restride_threads` — widen a t-thread stage to T threads, guard `tx < t`
-   (bit-correct: rms 64→256 identical).
-4. `_rename_buffers` — suffix each stage's buffers AND their `data` vars
-   (tilelang names CUDA params from `buffer.data`, so generic template names
-   like `x`/`out` must be suffixed to avoid collisions).
-5. `merge_stages_persistent` + `_normalize_param_order` — sequence freshened,
-   strip-mined, renamed bodies with `tvm_storage_sync("shared")` barriers, and
-   reorder params to tilelang's emission order (learned via a trial lowering).
+3. `restride_threads` — widen a t-thread stage to T threads, guard `tx < t`.
+4. `_rename_buffers` — suffix each stage's param buffers AND their `data` vars
+   (tilelang names CUDA params from `buffer.data`) AND allocated buffers
+   (scratch/acc in SBlock.alloc_buffers) to avoid SSA collisions.
+5. `merge_stages_persistent` — sequence freshened/strip-mined/renamed bodies
+   with `tvm_storage_sync("shared")` barriers.
+6. `_normalize_param_order` — reorder params to tilelang's emission order.
 
 ## Decode-stream fusion potential (from decode-b1-t1 phase)
 
@@ -83,25 +91,32 @@ the decode kernel count 2872 → 1767 (~38%). 289 runs have length>=2 (1394 call
 This is BEFORE the larger win of keeping intermediates CTA-local (shared/reg)
 instead of round-tripping global memory.
 
-## Remaining work to reach the decode megakernel
+## Remaining work to reach the decode megakernel targets
 
-1. **akas integration (the big one).** Extract the decode op sequence with
-   buffer wiring from the phase `forward.calls` (each call's `arguments` list
-   names model buffers; producer→consumer = output buffer appearing in a later
-   call's inputs). Group fusable runs, `build_megakernel` each, and replace the
-   group in the decode graph. This is `akas/compilation/policy.py` work.
-2. **Shared-memory staging.** For CTA_LOCAL producer→consumer edges, stage the
+1. **akas integration (the big one).** Add a graph rewrite in
+   `akas/compilation/` that groups the decode `forward.calls` fusable runs
+   (producer→consumer via `arguments` wiring) and emits fused megakernel calls
+   via `tensor.compiler.megakernel.build_megakernel`. Requires a registered
+   `megakernel` op path honoring akas's structural invariants (six-file layout,
+   lazy compiler imports, hash-lock via qualified_replacements). This is the
+   large structural piece.
+2. **Compile-time scaling.** `_normalize_param_order` does a full trial
+   `tilelang.lower` then `tx.build` lowers again (2× lowering per megakernel).
+   Reduction-heavy megakernels compile slowly (minutes). For the full decode
+   this must be optimized (derive param order without a full lowering, or cache
+   lowering across the two steps).
+3. **Shared-memory staging.** For CTA_LOCAL producer→consumer edges, stage the
    intermediate in shared memory (union byte array, `max_i L(s_i)`) instead of
    global — the actual decode win (decode is a captured CUDA graph, so launch
    overhead is NOT the target; eliminating global round-trips + fixed per-kernel
    GPU cost is).
-3. **Producer-consumer buffer aliasing.** Alias a consumer's input param to its
+4. **Producer-consumer buffer aliasing.** Alias a consumer's input param to its
    producer's output param so the intermediate shares one buffer (precursor to
    keeping it in shared memory).
-4. **Cross-CTA mailbox sync** for attention (split-KV window_merge) and MoE
+5. **Cross-CTA mailbox sync** for attention (split-KV window_merge) and MoE
    (data-dependent routing) — unified coherent L2 on sm_89 → in-kernel L2
-   mailbox / grid_sync (manual §7 table).
-5. **DP cut-point integration** into `akas/compilation/policy.py`, then
+   mailbox / grid_sync (manual §7 table). Attention/MoE GEMMs are NOT yet fused.
+6. **DP cut-point integration** into `akas/compilation/policy.py`, then
    end-to-end stream A/B qualification of the decode megakernel vs vLLM.
 
 ## Strategy note (from decode-gap-analysis.md)
