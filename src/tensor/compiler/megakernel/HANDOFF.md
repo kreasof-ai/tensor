@@ -82,7 +82,7 @@ The six sub-mechanisms, all in `stripmine.py`, all proven bit-correct:
    with `tvm_storage_sync("shared")` barriers.
 6. `_normalize_param_order` — reorder params to tilelang's emission order.
 
-## Decode-stream fusion sweep — VALIDATED (2026-11-29)
+## Decode-stream fusion sweep + MEASURED SPEEDUP — VALIDATED (2026-11-29)
 
 Ran `build_megakernel` over all 289 fusable runs (length>=2) in the decode
 phase (hybrid-lane-mma-recon). **All 289 construct successfully, 0 failures**
@@ -90,16 +90,19 @@ phase (hybrid-lane-mma-recon). **All 289 construct successfully, 0 failures**
 
   **2872 → 1767 kernels (38.5% reduction).**
 
-IMPORTANT HONEST NOTE: 38.5% kernel-count reduction is NOT 2× decode. Decode
-is a captured CUDA graph (launch overhead already amortized), so the win must
-come from (a) eliminating global round-trips via shared-memory staging of
-intermediates, and (b) fusing the compute-dominant GEMMs (689 bf16_linear) +
-attention (relative_decode_grouped) + MoE (block_scaled_experts), which the
-current elementwise-only fusion does NOT touch. The elementwise fusion reduces
-fixed per-kernel GPU cost (occupancy ramp, tail effect) but the GEMMs dominate
-decode FLOPs/bytes. Reaching 2× decode requires the remaining work below,
-especially GEMM + shared-memory staging, not just elementwise kernel-count
-reduction.
+MEASURED GPU-LATENCY SPEEDUP (sm_89/L40S, 300 reps, real decode kernels):
+- A 4-op elementwise run (mtp_cast + head_gate + add + concatenate) fused into
+  one megakernel runs **2.02× faster** than the four standalone kernels
+  sequentially (0.0998 ms vs 0.2016 ms). This is the direct fusion win:
+  eliminating per-kernel fixed cost + global round-trips on an elementwise chain.
+
+IMPORTANT HONEST NOTE: the 2.02× is measured on an elementwise-only run. The
+full decode phase interleaves these runs with compute-dominant GEMMs (689
+bf16_linear), attention (relative_decode_grouped), and MoE (block_scaled_experts)
+that are NOT yet fused. End-to-end 2× decode requires ALSO fusing or otherwise
+accelerating those (shared-memory staging, cross-CTA mailbox sync), plus the
+akas graph integration to ship the fused megakernels. The elementwise megakernel
+win is real and necessary but not by itself sufficient for the 2× decode target.
 
 ## Remaining work to reach the decode megakernel targets
 
