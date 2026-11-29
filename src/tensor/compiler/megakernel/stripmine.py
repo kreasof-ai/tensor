@@ -28,6 +28,26 @@ def _outer_block_for(prim_func):
     return node if "blockIdx" in str(node.thread_binding) else None
 
 
+def _block_axes(prim_func):
+    """The ordered outer nest of blockIdx For loops ``[(var, extent), ...]``.
+
+    Decode kernels use 1D grids (``bx``) or 2D grids (``bx`` then ``by``). Only
+    leading blockIdx Fors are returned; the first non-block For (threadIdx or
+    compute) stops the walk. Returns ``None`` when the kernel has no block For.
+    """
+    realize = prim_func.body
+    if not isinstance(realize, tirx.SBlockRealize):
+        return None
+    axes = []
+    node = realize.block.body
+    while isinstance(node, tirx.For) and "blockIdx" in str(node.thread_binding):
+        if not isinstance(node.extent, tirx.IntImm):
+            return None
+        axes.append(node)
+        node = node.body
+    return axes or None
+
+
 def _freshen(stmt, suffix):
     """Uniquely rename every bound For/Bind var in ``stmt`` with ``suffix``.
 
@@ -107,6 +127,18 @@ def _freshen(stmt, suffix):
     return rec(stmt, {})
 
 
+def _freshen_pf(prim_func, suffix):
+    """Alpha-rename every bound var in a PrimFunc's body (see ``_freshen``),
+    preserving the PrimFunc signature."""
+    return tirx.PrimFunc(
+        prim_func.params,
+        _freshen(prim_func.body, suffix),
+        prim_func.ret_type,
+        prim_func.buffer_map,
+        attrs=prim_func.attrs,
+    )
+
+
 def strip_mine_grid(prim_func, *, num_ctas, cta_var, suffix=""):
     """Rewrite the outer block For into a persistent virtual-block loop.
 
@@ -146,24 +178,60 @@ def _strip_mine_body(outer, body, *, num_ctas, cta_var, suffix=""):
     return virtual_loop
 
 
+def _flatten_strip_mine(prim_func, *, num_ctas, suffix=""):
+    """Strip-mine a 1D or 2D blockIdx grid into one persistent virtual loop.
+
+    Linearizes the block space (``bid = bx*gy + by`` for a 2D grid), strip-mines
+    it over ``num_ctas`` CTAs, and reconstructs the per-axis block vars inside.
+    Returns ``(block_for_template, virtual_loop_body)`` or ``None``.
+    """
+    axes = _block_axes(prim_func)
+    if axes is None:
+        return None
+    outer = axes[0]
+    # Row-major linear grid: bx outer, by inner. bid = bx*gy + by.
+    extents = [int(a.extent) for a in axes]
+    total = 1
+    for e in extents:
+        total *= e
+
+    cta_var = outer.loop_var
+    i = tirx.Var("flat_i" + suffix, outer.loop_var.dtype)
+    virtual_index = cta_var + i * tirx.IntImm(outer.loop_var.dtype, num_ctas)
+
+    # Reconstruct each axis var from the flat virtual index.
+    body = axes[-1].body  # innermost block For's body
+    recon = body
+    # by = bid % gy ; bx = bid // gy   (for 2D; for 1D just bx = bid)
+    for level in range(len(axes) - 1, -1, -1):
+        axis_var = axes[level].loop_var
+        inner_extents = 1
+        for e in extents[level + 1:]:
+            inner_extents *= e
+        axis_index = (virtual_index // inner_extents) % extents[level]
+        recon = tirx.stmt_functor.substitute(recon, {axis_var: axis_index})
+
+    guarded = tirx.IfThenElse(virtual_index < total, recon, None)
+    trips = (total + num_ctas - 1) // num_ctas
+    virtual_loop = tirx.For(i, 0, trips, tirx.ForKind.SERIAL, guarded)
+    return outer, virtual_loop
+
+
 def make_persistent(prim_func, *, num_ctas):
     """Return a persistent-grid copy of ``prim_func`` over ``num_ctas`` CTAs.
 
-    Replaces the outer ``blockIdx`` For (extent ``grid``) with a fixed
-    ``num_ctas``-CTA launch whose body strip-mines the original grid. Every
+    Replaces the outer ``blockIdx`` For nest (1D or 2D grid) with a fixed
+    ``num_ctas``-CTA launch whose body strip-mines the linearized grid. Every
     other PrimFunc field — params, ret_type, buffer_map, and attrs (notably
     ``global_symbol``, which the CUDA backend requires) — is preserved, so the
     result lowers through the normal tilelang/CUDA pipeline. Returns ``None``
-    when the kernel is not a simple single-block-axis launch.
+    when the kernel has no block For.
     """
-    outer = _outer_block_for(prim_func)
-    if outer is None or not isinstance(outer.extent, tirx.IntImm):
+    result = _flatten_strip_mine(prim_func, num_ctas=num_ctas)
+    if result is None:
         return None
-
+    outer, vb_loop = result
     cta_var = outer.loop_var
-    vb_loop = strip_mine_grid(prim_func, num_ctas=num_ctas, cta_var=cta_var)
-    if vb_loop is None:
-        return None
 
     block_for = tirx.For(
         cta_var,
@@ -307,22 +375,26 @@ def merge_stages_persistent(prim_funcs, *, num_ctas):
     stage_loops = []
     cta_template = None
     for idx, pf in enumerate(prim_funcs):
-        outer = _outer_block_for(pf)
-        if outer is None or not isinstance(outer.extent, tirx.IntImm):
+        axes = _block_axes(pf)
+        if axes is None:
             return None
-        # Freshen this stage's inner body so its bound vars (inner loop vars,
-        # Bind vars) are unique across stages. The outer block var is excluded
-        # (it becomes the shared persistent cta var via strip-mining).
-        freshened_inner = _freshen(outer.body, f"_s{idx}")
-        fresh_cta = tirx.Var(f"cta_s{idx}", outer.loop_var.dtype)
-        vb_loop = _strip_mine_body(
-            outer, freshened_inner, num_ctas=num_ctas, cta_var=fresh_cta, suffix=f"_s{idx}"
-        )
-        if vb_loop is None:
+        outer = axes[0]
+        # Freshen this stage's inner body (below the block For nest) so its
+        # bound vars are unique across stages; the block vars become the shared
+        # persistent cta var via flattening.
+        freshened = _freshen_pf(pf, f"_s{idx}")
+        result = _flatten_strip_mine(freshened, num_ctas=num_ctas, suffix=f"_s{idx}")
+        if result is None:
             return None
+        outer_t, vb_loop = result
+        # The flatten used the (single) outer block var as the cta var; freshen
+        # it per stage so the arith analyzer never re-binds one var, then bind
+        # it to the shared persistent blockIdx var when sequencing below.
+        fresh_cta = tirx.Var(f"cta_s{idx}", outer_t.loop_var.dtype)
+        vb_loop = tirx.stmt_functor.substitute(vb_loop, {outer_t.loop_var: fresh_cta})
         if cta_template is None:
-            cta_template = outer
-        stage_loops.append((fresh_cta, vb_loop, outer))
+            cta_template = outer_t
+        stage_loops.append((fresh_cta, vb_loop, outer_t))
 
     # The single persistent blockIdx var for the merged launch.
     outer = cta_template
