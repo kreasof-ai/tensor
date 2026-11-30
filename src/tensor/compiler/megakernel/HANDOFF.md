@@ -104,7 +104,7 @@ accelerating those (shared-memory staging, cross-CTA mailbox sync), plus the
 akas graph integration to ship the fused megakernels. The elementwise megakernel
 win is real and necessary but not by itself sufficient for the 2× decode target.
 
-## Full decode-phase fused-vs-original — MEASURED (2026-11-29)
+## Isolated decode kernel groups (2026-11-29)
 
 Built every guard-legal fusable run (145 of 289; the 144 containing a re-strided
 `normalized_block_mix` are declined by the fusion-legality guard, commit
@@ -122,10 +122,9 @@ kernels (L40S):
   - `head_gate+mtp_cast` ×48: **1.51×**
   - `rms` ×1: **1.53×**
 
-The 1.29× aggregate is lower than the per-run figures because back-to-back
-submission of many tiny kernels queues launches; the captured CUDA graph in the
-real runtime amortizes that, so the per-run 1.5–1.7× is representative of the
-fused segments.
+These timings cover the eligible kernel groups. CUDA Graph replay amortizes
+host launch overhead in AKAS, so the effect on a full decode step needs a
+captured-graph comparison.
 
 **Build time:** all 145 megakernels build in **142 s** total (the guard rejects
 the 144 pathological runs in ~0.04 s each; without it, a single one — run
@@ -139,15 +138,39 @@ fusion. Reaching 2× decode end-to-end still requires that path plus the akas
 integration; the elementwise/light-reduction fusion win measured here is real
 and bit-exact but does not by itself reach 2×.
 
+## AKAS captured decode and fusion use cases (2026-11-30)
+
+The experimental AKAS rewrite reduced Inkling-2-Mini C1 decode from 2,872 to
+2,679 kernel calls. At position 1,024 on an L40S, captured GPU step latency rose
+from 16.46 to 18.84 ms. The rebuild also changed 14 unfused kernel schedules,
+including BF16 linear and mixed-precision MoE variants, so the 2.38 ms difference
+applies to the two compiled programs as a whole. A controlled fusion test needs
+the same unfused kernels, input state, and graph timing boundaries.
+
+Block-local fusion can save GPU memory traffic when the same block owns the
+producer and consumer tile and can keep the intermediate in registers or shared
+memory. For example, an expert tile that owns both gate and up values can apply
+the gated activation before storing its result. The compiler can use the shared
+tile geometry for that group.
+
+A monokernel per layer is a candidate for low-batch decode. It would keep one
+physical launch geometry and redistribute work at each stage. Dependencies that
+cross blocks need grid-wide coordination. The current persistent merger inserts
+block-local barriers, and the whole-layer design has no measured AKAS speedup.
+
+At resident C64, a local AKAS change to load contiguous BF16 KV tiles improved
+full PP2048/TG128 decode from 1,053.5 to 1,150.7 tok/s. That improvement targeted
+relative attention's KV traffic. C64 fusion experiments should measure a
+reduction in that traffic or another profiled cost and compare full decode
+throughput against the improved baseline.
+[Published AKAS comparison](https://github.com/kreasof-ai/akas/blob/a55ebfd0686dc86567d4cd6ea71d277b5d1ae66e/benchmarks/runs/20261130141310433332-e6d422e1/comparison.md).
+
 ## Remaining work to reach the decode megakernel targets
 
-1. **akas integration (the big one).** Add a graph rewrite in
-   `akas/compilation/` that groups the decode `forward.calls` fusable runs
-   (producer→consumer via `arguments` wiring) and emits fused megakernel calls
-   via `tensor.compiler.megakernel.build_megakernel`. Requires a registered
-   `megakernel` op path honoring akas's structural invariants (six-file layout,
-   lazy compiler imports, hash-lock via qualified_replacements). This is the
-   large structural piece.
+1. **AKAS integration.** The experimental rewrite groups adjacent eligible
+   decode calls and emits fused groups through `build_megakernel`. Qualify
+   individual fusion choices on a captured graph with the surrounding kernel
+   schedules held fixed.
 2. **Compile-time scaling — SOLVED (commit `a7d1f0d`).** The double-lowering is
    eliminated: `build_megakernel_artifact` reuses the trial `tilelang.lower`
    (that param-order normalization already performs) and feeds its `device_mod`
@@ -172,8 +195,8 @@ and bit-exact but does not by itself reach 2×.
 5. **Cross-CTA mailbox sync** for attention (split-KV window_merge) and MoE
    (data-dependent routing) — unified coherent L2 on sm_89 → in-kernel L2
    mailbox / grid_sync (manual §7 table). Attention/MoE GEMMs are NOT yet fused.
-6. **DP cut-point integration** into `akas/compilation/policy.py`, then
-   end-to-end stream A/B qualification of the decode megakernel vs vLLM.
+6. **DP cut-point integration** into `akas/compilation/policy.py`, then native
+   decode comparisons at matched resident batch sizes.
 
 ## Strategy note (from decode-gap-analysis.md)
 
@@ -201,6 +224,6 @@ mailbox sync, validation) builds on top of it. See CDNA4_TENSOR_AKAS_MANUAL.md
 
 ## sm_89 decode context (from akas, for the cost model inputs)
 
-decode-b1 = 2872 kernels; ~95% fixed per-kernel cost (16.6 ms C1, 0.88 ms C256).
-Clean elementwise fusion (akas block_mix_rms + cast fold) banked ~4.6% (2872->2732).
-The 2x decode target needs this §6 transform (est 2872->~148 persistent kernels).
+The earlier fixed-cost estimate used a C256 submission measurement that ran in
+waves. Resident C256 remains unmeasured. Use captured-graph samples at verified
+resident batch sizes when estimating how decode cost scales with batch size.
