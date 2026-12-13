@@ -32,23 +32,35 @@ def lowering_options(target, kernel=None):
 
 def lower_kernel(kernel, target, *, shape_domain=None, symbols=None):
     """Canonical CUDA lowering shared by artifact production and inspection."""
-    import tilelang
-    from tvm.target import Target
-    from tensor.compiler.cuda.prelower import lower_cuda_operations
-    from tensor.compiler.frontend.domain import constrain
     from tensor.compiler.frontend.signature import frontend_arguments
 
     if symbols is None:
         symbols = {}
         frontend_arguments(kernel, symbols, shape_domain=shape_domain)
+    kernel, prelowering = prepare_kernel(kernel, target, shape_domain, symbols)
+    lowered, cuda = emit_cuda(kernel, target)
+    return kernel, prelowering, lowered, cuda
+
+
+def prepare_kernel(kernel, target, shape_domain, symbols):
+    """Check the logical computation and apply guarded shape facts even on cache hits."""
+    from tensor.compiler.cuda.prelower import lower_cuda_operations
+    from tensor.compiler.frontend.domain import constrain
+
     kernel, prelowering = lower_cuda_operations(kernel, target)
-    kernel = constrain(kernel, shape_domain, symbols)
+    return constrain(kernel, shape_domain, symbols), prelowering
+
+
+def emit_cuda(kernel, target):
+    import tilelang
+    from tvm.target import Target
+
     resolved = Target({"kind": "cuda", "arch": target})
     config = lowering_options(target, kernel)
     with tilelang.transform.PassContext(opt_level=3, config=config), resolved:
         lowered = tilelang.lower(kernel, target=resolved, enable_device_compile=False)
     cuda = lower_cuda_intrinsics(str(lowered.kernel_source))
-    return kernel, prelowering, lowered, cuda
+    return lowered, cuda
 
 
 def lower_cuda_intrinsics(source):

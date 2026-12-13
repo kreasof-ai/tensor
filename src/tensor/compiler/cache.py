@@ -70,12 +70,31 @@ def _write_cache(root: Path, key: str, data: bytes, extension: str = "cubin") ->
             ).encode(),
         ),
     ):
-        with tempfile.NamedTemporaryFile(
-            dir=root, prefix=f".{key}-", delete=False
-        ) as stream:
-            temporary = Path(stream.name)
-            stream.write(content)
-        try:
-            os.replace(temporary, root / f"{key}{suffix}")
-        finally:
-            temporary.unlink(missing_ok=True)
+        _atomic_write(root / f"{key}{suffix}", content)
+
+
+def _atomic_write(path: Path, content: bytes) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        stream.write(content)
+    try:
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _image_key(inputs: str, lowering: dict) -> str:
+    return hashlib.sha256(json.dumps([inputs, lowering], sort_keys=True).encode()).hexdigest()
+
+
+def _cached_lowering(root: Path, inputs: str):
+    """Only reuse launch metadata bound to the same checked compiler image."""
+    try:
+        lowering = json.loads((root / f"{inputs}.lowering.json").read_bytes())
+        key = _image_key(inputs, lowering)
+        image = _cached_image(root, key)
+        if image is not None:
+            return key, lowering, image
+    except (OSError, ValueError, TypeError):
+        pass
+    return None

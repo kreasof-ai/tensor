@@ -111,11 +111,10 @@ def build_cuda(
         symbol = str(kernel.attrs["global_symbol"])
         ir = tvm.ir.save_json(tvm.IRModule({symbol: kernel}))
         from tensor.compiler.cuda.prelower import lowering_identity
-        from tensor.compiler.cuda.lowering import lower_kernel, lowering_options
+        from tensor.compiler.cuda.lowering import prepare_kernel, emit_cuda, lowering_options
 
         domain = spec.get("shape_domain")
-        kernel, prelowering, lowered, cuda = lower_kernel(
-            kernel, target, shape_domain=domain, symbols=symbols)
+        kernel, prelowering = prepare_kernel(kernel, target, domain, symbols)
         lowered_ir = tvm.ir.save_json(tvm.IRModule({symbol: kernel}))
         # Retain pass settings in compiler/cache provenance.
         pass_config = lowering_options(target, kernel)
@@ -123,14 +122,6 @@ def build_cuda(
         raise BuildError(
             f"TileLang lowering failed: {type(exc).__name__}: {exc}"
         ) from exc
-    try:
-        entrypoint, abi, launch = device_signature(kernel, lowered, cuda, symbols)
-    except (ValueError, TypeError, AttributeError) as exc:
-        raise BuildError(f"unsupported CUDA signature: {exc}") from exc
-    if "launch" in spec and _launch(spec["launch"]) != launch:
-        raise BuildError(
-            f"declared launch {spec['launch']} disagrees with lowered kernel {launch}"
-        )
     tilelang_root = Path(tilelang.__file__).parent
     includes = (
         tilelang_root / "src",
@@ -160,31 +151,58 @@ def build_cuda(
         if compiler_identity["name"] == "nvrtc"
         else includes
     )
+    # Producer text is provenance, not an IR identity: different factories and
+    # schedules may emit byte-identical programs. Always run the frontend and
+    # semantic checks, then share the expensive TileLang lowering and image.
+    from tensor.compiler.cache import _atomic_write, _cached_lowering, _image_key
+    from tensor.compiler.cuda.tensor_map import descriptors
+
+    source_sha256 = (checked[0]["source_sha256"] if checked
+                     else hashlib.sha256(source_path.read_bytes()).hexdigest())
     cache_identity = {
-        "source_sha256": checked[0]["source_sha256"]
-        if checked
-        else hashlib.sha256(source_path.read_bytes()).hexdigest(),
+        "builder_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "frontend_sha256": hashlib.sha256(ir.encode()).hexdigest(),
         "prelowered_sha256": hashlib.sha256(lowered_ir.encode()).hexdigest(),
+        "arguments": arguments,
+        "symbols": symbols,
         "headers_sha256": _header_hash(hashed_includes),
         "target": target,
         "compiler": compiler_identity,
         "tilelang_version": version("tilelang"),
         "tvm_ffi_version": version("apache-tvm-ffi"),
-        "cuda_sha256": hashlib.sha256(cuda.encode()).hexdigest(),
         "shape_domain": domain,
         "domain_lowering_sha256": hashlib.sha256(
             Path(__file__).parent.parent.joinpath("frontend/domain.py").read_bytes()
         ).hexdigest(),
     }
-    key = hashlib.sha256(
+    inputs = hashlib.sha256(
         json.dumps(cache_identity, sort_keys=True).encode()
     ).hexdigest()
     root = _cache_root(cache_dir)
-    cubin = _cached_image(root, key)
-    hit = cubin is not None
+    cached = _cached_lowering(root, inputs)
     compile_seconds = 0.0
-    if cubin is None:
+    if cached is None:
+        try:
+            lowered, cuda = emit_cuda(kernel, target)
+        except Exception as exc:
+            raise BuildError(f"TileLang lowering failed: {type(exc).__name__}: {exc}") from exc
+        try:
+            entrypoint, abi, launch = device_signature(kernel, lowered, cuda, symbols)
+            tensor_maps = {v["buffer"]: v["descriptor"] for v in descriptors(kernel, lowered).values()}
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise BuildError(f"unsupported CUDA signature: {exc}") from exc
+        lowering = dict(entrypoint=entrypoint, abi=abi, launch=launch, tensor_maps=tensor_maps,
+                        symbols=symbols, cuda_sha256=hashlib.sha256(cuda.encode()).hexdigest())
+        key = _image_key(inputs, lowering)
+    else:
+        key, lowering, cubin = cached
+        entrypoint, abi, launch = lowering["entrypoint"], lowering["abi"], lowering["launch"]
+        tensor_maps, symbols = lowering["tensor_maps"], lowering["symbols"]
+    if "launch" in spec and _launch(spec["launch"]) != launch:
+        raise BuildError(
+            f"declared launch {spec['launch']} disagrees with lowered kernel {launch}"
+        )
+    if cached is None:
         compile_started = time.perf_counter()
         try:
             cubin = backend.compile(cuda, target, includes)
@@ -193,6 +211,7 @@ def build_cuda(
         compile_seconds = time.perf_counter() - compile_started
         try:
             _write_cache(root, key, cubin)
+            _atomic_write(root / f"{inputs}.lowering.json", json.dumps(lowering).encode())
         except OSError:
             pass  # An unwritable cache does not prevent a successful build.
     files = {
@@ -200,8 +219,6 @@ def build_cuda(
         "kernel.tirx.json": ir.encode(),
         **_notices(tilelang_root),
     }
-    from tensor.compiler.cuda.tensor_map import descriptors
-    tensor_maps = {v["buffer"]:v["descriptor"] for v in descriptors(kernel, lowered).values()}
     requirement = runtime_requirement(arguments, symbols)
     if tensor_maps:
         requirement["required_capabilities"].append("cuda_tensor_maps")
@@ -221,7 +238,7 @@ def build_cuda(
         "symbols": symbols,
         "abi": abi,
         **({"cuda_tensor_maps": tensor_maps} if tensor_maps else {}),
-        "source_sha256": cache_identity["source_sha256"],
+        "source_sha256": source_sha256,
         "tilelang_version": version("tilelang"),
         "tvm_ffi_version": version("apache-tvm-ffi"),
         "op_set": _op_set(ir),
@@ -264,7 +281,7 @@ def build_cuda(
         "compile_seconds": compile_seconds,
         "compiler": compiler_identity["name"],
         "nvcc_seconds": compile_seconds if compiler_identity["name"] == "nvcc" else 0.0,
-        "cache_hit": hit,
+        "cache_hit": cached is not None,
         "cache_key": key,
         "gpu_execution": "unverified",
     }
