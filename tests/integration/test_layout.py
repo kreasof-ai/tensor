@@ -10,13 +10,16 @@ def test_canonical_modules_are_available_without_retired_aliases():
     canonical = (
         'runtime.buffer', 'runtime.executable', 'runtime.session', 'runtime.event',
         'runtime.abi', 'runtime.signature', 'runtime.dlpack', 'runtime.manual',
+        'runtime.communication',
         'providers.cuda.device', 'providers.cuda.driver', 'providers.cuda.graph',
+        'providers.cuda.communication', 'providers.cuda.p2p',
         'providers.cpu', 'providers.webgpu.device', 'providers.webgpu.plan',
         'artifacts.format', 'artifacts.webgpu', 'artifacts.portable',
         'modules.project', 'modules.module', 'modules.resolver', 'modules.registry',
         'compiler.build', 'compiler.cuda.nvrtc', 'compiler.frontend.signature',
         'compiler.cpu', 'compiler.webgpu.build', 'compiler.webgpu.passes.matmul',
         'compiler.tuning', 'diagnostics', 'cli.main', 'cli.inspect', 'cli.run',
+        'compiler.communication',
     )
     for name in canonical:
         importlib.import_module('tensor.' + name)

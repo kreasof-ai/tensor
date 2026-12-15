@@ -220,3 +220,38 @@ and attention backward, LayerNorm, GELU, cross-entropy, clipping and AdamW.
 See the [Phase 6 report](../research/studies/nanogpt-training/reports/phase6-nanogpt.md) for compilation, clean
 consumer execution and numerical checks. This is a bounded training template;
 the manual interface is available independently of that template.
+
+## Communication plans
+
+`tensor.runtime.communication` defines provider-neutral data movement. A
+`Movement` describes a collective or point-to-point operation, a `Topology`
+describes directed rank links, and a `CommunicationPlan` records the selected
+algorithm, protocol, channels, chunk size, and resource requirements.
+
+```python
+from tensor.runtime.communication import Movement
+
+movement = Movement("all_reduce", 4096, "float32", 2)
+```
+
+A provider implements `Communicator.bind(device)` and the returned
+`BoundCommunicator` operations. `BoundCommunication` binds a movement, selected
+plan, and Tensor buffers into an allocation-free runtime call that a caller can
+place beside ordinary kernel calls. Communication is stream-ordered; callers
+must not assume CUDA graph capture unless the bound communicator explicitly
+marks itself capture-safe.
+
+`NCCLCommunicator` and `P2PCommunicator` in `tensor.providers.cuda` implement
+this interface for local CUDA device groups. `P2PCommunicator` is a Tensor-owned
+compatibility transport using CUDA peer copies and Tensor-compiled reduction
+kernels; it does not require CUDA IPC handles. Small decode-sized messages use
+fused peer-read/peer-write kernels and CUDA graph replay; larger messages use
+peer copies with separate reduction kernels. Vendored MSCCL++ device headers
+are kept under `tensor.native.mscclpp` for isolated primitive work; the full
+MSCCL++ runtime is not a provider.
+
+The compiler-side `tensor.compiler.communication` fits measured latency and
+bandwidth curves and ranks algorithm candidates on the host. It does not run
+inside the runtime and does not require a framework import. A model compiler can
+therefore calibrate a few payload sizes, prune the combinatorial algorithm
+space, and measure only a small set of finalists.

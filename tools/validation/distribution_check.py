@@ -133,6 +133,10 @@ from tensor.cli import main
 assert {d.metadata['Name'].lower() for d in metadata.distributions()} == {'tensor-workspace', 'numpy'}
 assert tensor.__version__ == metadata.version('tensor-workspace')
 tensor.assert_close(np.array([1, 2], dtype=np.float32), [1, 2])
+movement = tensor.Movement('all_reduce', 4096, 'float32', 2)
+plan = tensor.CommunicationPlan('auto', 'auto')
+assert movement.key[:2] == ('all_reduce', 2)
+assert plan.key == ('auto', 'auto', 'default', 1, 0, False)
 for args in (['--version'], ['--help'], ['run', '--help'], ['build', '--help']):
     try:
         main(args)

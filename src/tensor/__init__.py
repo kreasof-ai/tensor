@@ -1,6 +1,15 @@
 """Tensor's CUDA kernel workbench. Compiler imports are deferred until build."""
 
 from tensor.runtime.buffer import Buffer
+from tensor.runtime.communication import (
+    BoundCommunication,
+    BoundCommunicator,
+    CommunicationPlan,
+    Communicator,
+    Movement,
+    Topology,
+    buffer_nbytes,
+)
 from tensor.runtime.executable import Executable
 from tensor.runtime.event import Event
 from tensor.runtime.timing import bench
@@ -62,6 +71,12 @@ __version__ = "0.1.0"
 __all__ = [
     "TensorRuntimeError",
     "Buffer",
+    "BoundCommunication",
+    "BoundCommunicator",
+    "CommunicationPlan",
+    "Communicator",
+    "Movement",
+    "Topology",
     "Device",
     "Executable",
     "Event",
@@ -72,6 +87,7 @@ __all__ = [
     "BackwardContext",
     "assert_close",
     "bench",
+    "buffer_nbytes",
     "build",
     "cache_info",
 ]
