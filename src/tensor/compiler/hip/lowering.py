@@ -1,0 +1,178 @@
+"""Tensor-owned HIP/SIMT lowering.
+
+This deliberately does not use TileLang's HIP backend or HIP template library.
+Tile operations are first lowered by Tensor's shared SIMT passes, then emitted as
+plain HIP C++ for an explicitly supported subset.
+"""
+
+from __future__ import annotations
+
+import re
+
+from tensor.compiler.errors import BuildError
+from tensor.compiler.simt.barriers import verify_uniform_barriers
+from tensor.compiler.simt.lowering import lower_simt_gemm
+from tensor.compiler.simt.unroll import lower_explicit_unroll
+
+HIP_TARGET = re.compile(r"gfx[0-9a-z]+\Z")
+
+_UNSUPPORTED_SOURCE = re.compile(
+    r"\btl::|tl_templates|__nv_|\bnv_|\bcuda[A-Za-z_]|cuda::|__cuda|CUDA_|"
+    r"CUtensorMap|__grid_constant__|cooperative_groups|\bwmma::|\bnvcuda::|"
+    r"\bhipblas|\brocblas|\b__asm(?:__)?\b|"
+    r"\basm\s*(?:\(|(?:__)?volatile(?:__)?\b)|"
+    r"cp\.async|mbarrier|ldmatrix|stmatrix|"
+    r"(?i:\bwgmma\b|\bmfma\b)|\bmm[aA]\.|\btcgen05\b|"
+    r"tensormap|(?i:tensor_?map|\btma\b)"
+)
+
+_HEADER = """#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_bf16.h>
+
+#ifndef TENSOR_HIP_TYPES
+#define TENSOR_HIP_TYPES
+typedef _Float16 half_t;
+typedef __hip_bfloat16 bfloat16_t;
+#endif
+
+__device__ __forceinline__ unsigned int tensor_pack_half2(
+    __half lo, __half hi) {
+    return ((unsigned int)__half_as_ushort(lo))
+        | ((unsigned int)__half_as_ushort(hi) << 16);
+}
+
+__device__ __forceinline__ float tensor_unpack_f16(unsigned int bits) {
+    __half_raw raw;
+    raw.x = (unsigned short)(bits & 0xffffu);
+    return __half2float(__half(raw));
+}
+
+__device__ __forceinline__ unsigned int tensor_byte_align_u32(
+    unsigned int lo, unsigned int hi, unsigned int byte) {
+    unsigned int shift = (byte & 3u) * 8u;
+    return shift == 0u ? lo : ((lo >> shift) | (hi << (32u - shift)));
+}
+
+// Generic scalar/vector helpers used by portable TileLang extern calls.
+typedef float f32;
+template <typename T>
+struct vec4 {
+    T x, y, z, w;
+    __device__ __forceinline__ vec4(T x_, T y_, T z_, T w_)
+        : x(x_), y(y_), z(z_), w(w_) {}
+};
+typedef vec4<float> float32x4;
+
+__device__ __forceinline__ float dot(float32x4 a, float32x4 b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+__device__ __forceinline__ float dot(float4 a, float4 b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+__device__ __forceinline__ unsigned int tensor_subgroup_size() {
+    return (unsigned int)warpSize;
+}
+
+__device__ __forceinline__ float subgroupShuffleXor(
+    float value, unsigned int lane_mask) {
+    return __shfl_xor(value, (int)lane_mask);
+}
+"""
+
+
+def lower_hip_kernel(kernel):
+    """Lower portable tile ops into the explicit SIMT subset used by HIP."""
+    cuda_attrs = [
+        str(name)
+        for name in kernel.attrs.keys()  # noqa: SIM118 - DictAttrs iterates by key only
+        if str(name).startswith("tensor.cuda.")
+    ]
+    if cuda_attrs:
+        raise BuildError(
+            "HIP lowering rejects CUDA-specific schedule attributes: "
+            + ", ".join(sorted(cuda_attrs))
+        )
+    kernel = lower_simt_gemm(
+        kernel,
+        namespace="tensor.hip",
+        prefix="hip",
+        label="HIP",
+        flatten_grid_z=False,
+    )
+    return lower_explicit_unroll(kernel, namespace="tensor.hip", label="HIP")
+
+
+def check_hip_source(source):
+    """Reject residual CUDA/TileLang/PTX constructs outside the SIMT subset."""
+    if _UNSUPPORTED_SOURCE.search(source):
+        raise BuildError(
+            "HIP lowering found an unsupported CUDA/TileLang construct; "
+            "only the explicit Tensor SIMT profile is supported"
+        )
+    return source
+
+
+def _repair_vector_extern_components(source):
+    """Work around TVM's CUDA printer splitting vector extern assignments.
+
+    For a vector-returning extern call TVM emits one assignment per component
+    but repeats the full vector expression. HIP's C++ types make that invalid;
+    append the component selector to each right-hand side.
+    """
+    pattern = re.compile(
+        r"^(\s*)([A-Za-z_]\w*)\.([xyzw]) = (vec4<f32>\(.*\));\s*$",
+        re.MULTILINE,
+    )
+    return pattern.sub(
+        lambda match: (
+            f"{match.group(1)}{match.group(2)}.{match.group(3)} = "
+            f"{match.group(4)}.{match.group(3)};"
+        ),
+        source,
+    )
+
+
+def hip_source(kernel):
+    """Emit HIP C++ for an already-SIMT-lowered kernel.
+
+    Tensor uses TVM's scalar CUDA source printer only as a generic SIMT printer;
+    TileLang's HIP backend and CUDA/TileLang template headers are not used.
+    The resulting source is checked for leftover template or CUDA constructs.
+    """
+    from tensor.compiler.cuda.lowering import emit_cuda
+
+    lowered, source = emit_cuda(kernel, "sm_86")
+    source = re.sub(
+        r"^\s*#include <tl_templates/[^>]+>\s*$",
+        "",
+        source,
+        flags=re.MULTILINE,
+    )
+    source = re.sub(
+        r"^\s*#include <cuda_fp16\.h>\s*$",
+        "#include <hip/hip_fp16.h>",
+        source,
+        flags=re.MULTILINE,
+    )
+    source = re.sub(
+        r"^\s*#include <cuda_bf16\.h>\s*$",
+        "#include <hip/hip_bf16.h>",
+        source,
+        flags=re.MULTILINE,
+    )
+    source = re.sub(
+        r"^\s*#include <cuda_fp8\.h>\s*$",
+        "#include <hip/hip_fp8.h>",
+        source,
+        flags=re.MULTILINE,
+    )
+    source = re.sub(r"^\s*#include <cuda\.h>\s*$", "", source, flags=re.MULTILINE)
+    source = source.replace("__pack_half2(", "tensor_pack_half2(")
+    source = _repair_vector_extern_components(source)
+    check_hip_source(source)
+    for function in lowered.device_mod.functions.values():
+        verify_uniform_barriers(function, label="HIP")
+    return lowered, _HEADER + source

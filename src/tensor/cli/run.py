@@ -19,6 +19,18 @@ def _execution_target(provider, ordinal):
         return probe(ordinal)
     if provider == "cpu":
         return {"status": "ok", "arch": "cpu-linux-x86_64"}
+    if provider == "hip":
+        from tensor.providers.hip.device import Device
+
+        try:
+            with Device(ordinal) as device:
+                return {
+                    "status": "ok",
+                    "arch": device.info["arch"],
+                    "device": device.info,
+                }
+        except Exception as exc:
+            return {"status": "unavailable", "detail": str(exc)}
     from tensor.diagnostics import check_device
 
     return check_device(ordinal)

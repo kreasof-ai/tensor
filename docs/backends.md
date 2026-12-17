@@ -9,16 +9,50 @@ streams, sessions, and explicit backward.
 |---|---|---|
 | CUDA | CUDA image | NVIDIA driver; compiler/toolkit needed only on the producer |
 | WebGPU | WGSL (`webgpu-portable-v1`) | Tensor's optional `webgpu` extra and a supported native adapter |
+| HIP (experimental) | AMDGPU HSACO (`gfx1031`) | AMD GPU and TheRock HIP runtime; compiler uses `TENSOR_HIPCC` |
 | CPU | CPU implementation | See the tested scope in [compatibility](compatibility.md) |
 
 ```python
 import tensor as tx
 cuda = tx.Device(provider="cuda")
 webgpu = tx.Device(provider="webgpu")
+hip = tx.Device(provider="hip")
 ```
 
 Use `tensor doctor --provider cuda --json` or
 `tensor doctor --provider webgpu --json` to inspect the environment.
+
+## HIP contracts (experimental)
+
+The HIP provider consumes Tensor-produced AMDGPU ELF code objects (`HSACO`),
+not TileLang's HIP backend or arbitrary HIP/CUDA fatbins. Tensor owns the
+SIMT lowering and rejects CUDA-specific constructs (TMA, WGMMA, tensor maps,
+inline PTX) rather than silently changing the computation.
+
+The current validated profile is FP16/FP32 SIMT elementwise, GEMM/linear,
+composition, and the attention shapes covered by the WebGPU validation suite.
+The cross-backend RX 6700 XT comparison also covers AKAS GGUF Q4_0/Q4_K/Q6_K
+prefill and single-row decode kernels. The RX 6700 XT (`gfx1031`, RDNA 2) path
+uses AMD's TheRock user-space runtime;
+`rocm-sdk-device-gfx1031` is published by AMD but is not listed as a supported
+HIP SDK configuration, so treat it as experimental and pin exact package
+versions. Other AMDGPU targets require separate validation.
+
+Install the compiler and user-space runtime into a scratch environment, then
+build with an exact target and its `hipcc`:
+
+```powershell
+uv pip install "rocm[libraries,device-gfx1031]==7.14.1"
+$env:TENSOR_HIPCC = "C:\path\to\venv\Scripts\hipcc.exe"
+tensor build examples/webgpu_gemm.py --provider hip --target gfx1031 --out build/gemm-hip.tbin
+```
+
+The runtime loads `amdhip64` through `TENSOR_HIP_RUNTIME`, or through
+`TENSOR_HIP_HOME`/`HIP_PATH`/`ROCM_PATH`. Use
+`tensor doctor --provider hip --json` to check the device. HIP artifacts are
+rejected when their ELF machine or manifest target does not match the selected
+device. The provider uses the default HIP stream and explicit host transfers;
+it does not expose DLPack, external streams, CUDA tensor maps, or MFMA/WMMA.
 
 ## WebGPU contracts
 

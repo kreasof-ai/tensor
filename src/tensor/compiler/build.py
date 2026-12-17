@@ -21,6 +21,8 @@ def build_artifact(
         from tensor.compiler.cpu import build_cpu as build
     elif provider == "webgpu":
         from tensor.compiler.webgpu.build import build_webgpu as build
+    elif provider == "hip":
+        from tensor.compiler.hip.build import build_hip as build
     else:
         raise BuildError(f"unsupported compiler provider {provider!r}")
     return build(

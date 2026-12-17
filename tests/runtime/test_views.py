@@ -8,7 +8,7 @@ import pytest
 import tensor
 
 
-@pytest.mark.parametrize("provider", ["cuda", "webgpu"])
+@pytest.mark.parametrize("provider", ["cuda", "webgpu", "hip"])
 def test_reshape_view_borrows_storage_and_checks_base_lifetime(provider, tmp_path):
     if os.environ.get("TENSOR_"+provider.upper()) != "1":
         pytest.skip("enable provider to test borrowed storage")
@@ -55,7 +55,7 @@ def test_view_rejects_invalid_shape_before_registering_descriptor(shape):
     assert not device._buffers
 
 
-@pytest.mark.parametrize("provider", ["cuda", "webgpu"])
+@pytest.mark.parametrize("provider", ["cuda", "webgpu", "hip"])
 @pytest.mark.parametrize("dtype,count", [("float32", 12), ("float16", 3)])
 def test_device_copy_preserves_storage_and_borrowed_views(provider, dtype, count):
     if os.environ.get("TENSOR_"+provider.upper()) != "1":
@@ -76,7 +76,7 @@ def test_device_copy_preserves_storage_and_borrowed_views(provider, dtype, count
         np.testing.assert_array_equal(destination.to_numpy(), expected)
 
 
-@pytest.mark.parametrize("provider", ["cuda", "webgpu"])
+@pytest.mark.parametrize("provider", ["cuda", "webgpu", "hip"])
 @pytest.mark.parametrize("dtype", ["float32", "float16", "int32", "uint32"])
 def test_device_zeros_uses_no_host_fill_and_covers_alignment(provider, dtype, monkeypatch):
     if os.environ.get("TENSOR_" + provider.upper()) != "1":

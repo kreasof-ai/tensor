@@ -21,8 +21,9 @@
 </p>
 
 Compilation and execution are separate: consumers need the runtime and their
-hardware driver, without TileLang, TVM, or PyTorch. CUDA, WebGPU, and a scoped CPU
-provider share buffer and executable contracts. Tensor is pre-1.0 (`0.1.0`);
+hardware driver, without TileLang, TVM, or PyTorch. CUDA, WebGPU, an experimental
+HIP provider, and a scoped CPU provider share buffer and executable contracts.
+Tensor is pre-1.0 (`0.1.0`);
 see [compatibility](docs/compatibility.md) before transferring artifacts.
 
 ## CUDA benchmark showcase
@@ -47,6 +48,38 @@ scheduled native TileLang or measure full-model or serving performance.
 
 See the [full benchmark study](research/studies/cuda-showcase/README.md) for
 per-case timings, matched controls, raw evidence, limitations and reproduction.
+
+## WebGPU vs AMD HIP on RX 6700 XT
+
+Measured on **AMD Radeon RX 6700 XT (`gfx1031`), 17 December 2026**, using the
+same portable TileLang sources for both providers. GGUF kernels are reused
+unchanged from the sibling [AKAS](https://github.com/kreasof-ai/akas) checkout.
+Times are median preallocated completed-call latency, including launch and
+synchronization but excluding compilation, uploads, and downloads. Each case
+passed its NumPy reference check.
+
+| Workload | WebGPU | HIP | HIP speedup |
+|---|---:|---:|---:|
+| FP16 matmul, 128x1024x1024 | 0.495 ms | 0.153 ms | 3.23x |
+| Flash Attention, B1 H8 S512 D64 | 0.975 ms | 0.467 ms | 2.09x |
+| Dense MLA decode, B1 H16 S1024 | 1.003 ms | 0.236 ms | 4.24x |
+| GGUF prefill, Q4_0 | 0.375 ms | 0.186 ms | 2.02x |
+| GGUF prefill, Q4_K | 0.402 ms | 0.222 ms | 1.81x |
+| GGUF prefill, Q6_K | 0.371 ms | 0.182 ms | 2.04x |
+| GGUF single-row decode, Q4_0 | 0.328 ms | 0.101 ms | 3.25x |
+| GGUF single-row decode, Q4_K | 0.334 ms | 0.096 ms | 3.47x |
+| GGUF single-row decode, Q6_K | 0.359 ms | 0.114 ms | 3.15x |
+
+MLA uses a 4x16 query/KV tile so it fits WebGPU's 32 KiB workgroup-storage
+limit; this is a cross-backend schedule, not the CUDA showcase's larger tile.
+The table is a representative five-family comparison, not the full 17-case
+CUDA matrix. Reproduce with:
+
+```powershell
+$env:TENSOR_HIPCC = "C:\path\to\therock\Scripts\hipcc.exe"
+uv run --locked python benchmarks/kernels/webgpu_hip_compare.py `
+  --out build/webgpu-hip-comparison --akas ..\akas
+```
 
 ## Install the CLI
 

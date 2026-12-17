@@ -7,7 +7,7 @@ import importlib
 from pathlib import Path
 import tempfile
 from tensor.runtime.abi import ABI_MAJOR, ABI_MINOR
-from tensor.artifacts.format import ArtifactError, read_artifact
+from tensor.artifacts.format import ArtifactError, HIP_TARGETS, read_artifact
 from tensor.modules.cache import _atomic
 from tensor.modules.cache import _cached
 from tensor.modules.content import _canonical
@@ -57,6 +57,9 @@ class Module:
                 from tensor.artifacts.webgpu import TARGET as WEBGPU_TARGET
 
                 target = WEBGPU_TARGET
+            elif provider == "hip":
+                with implementation() as device:
+                    target = device.info["arch"]
             else:
                 from tensor.diagnostics import check_device
 
@@ -73,6 +76,13 @@ class Module:
             )
             or (provider == "cpu" and target != "cpu-linux-x86_64")
             or (provider == "webgpu" and target != "webgpu-portable-v1")
+            or (
+                provider == "hip"
+                and (
+                    not isinstance(target, str)
+                    or target not in HIP_TARGETS
+                )
+            )
         ):
             raise ModuleError("target does not match the requested provider")
         root = self.cache / "packages" / self.digest
@@ -137,6 +147,8 @@ class Module:
             if provider == "webgpu"
             else "native"
             if provider == "cpu"
+            else "hipcc"
+            if provider == "hip"
             else "nvcc"
             if nvcc
             else "nvrtc"

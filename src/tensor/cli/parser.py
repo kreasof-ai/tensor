@@ -64,14 +64,14 @@ def make_parser():
         "--cache-dir", help="compiler cache used by explicit compilation"
     )
     doctor = commands.add_parser(
-        "doctor", help="check the CUDA build and device environment"
+        "doctor", help="check the provider build and device environment"
     )
     doctor.add_argument(
         "--target",
-        help="explicit CUDA target, e.g. sm_86; permits a GPU-free build host",
+        help="explicit provider target, e.g. sm_86 or gfx1031; permits a GPU-free build host",
     )
     doctor.add_argument(
-        "--device", type=int, default=0, help="CUDA device ordinal (default: 0)"
+        "--device", type=int, default=0, help="device ordinal (default: 0)"
     )
     doctor.add_argument("--nvcc", help="explicit path to the CUDA compiler")
     doctor.add_argument(
@@ -85,7 +85,7 @@ def make_parser():
     )
     build.add_argument(
         "--target",
-        help="exact CUDA target, e.g. sm_86 (detected from device 0 by default)",
+        help="exact provider target, e.g. sm_86 or gfx1031 (detected by default)",
     )
     build.add_argument("--nvcc", help="explicit path to the CUDA compiler")
     build.add_argument("--cache-dir", help="override the content-addressed build cache")
@@ -99,10 +99,10 @@ def make_parser():
     inspect.add_argument(
         "--stage", choices=("manifest", "tirx", "target", "passes"), default="manifest"
     )
-    inspect.add_argument("--target", help="CUDA target for source lowering")
+    inspect.add_argument("--target", help="provider target for source lowering")
     inspect.add_argument("--nvcc", help="explicit compiler used by --compile")
     inspect.add_argument("--out", help="new directory for pass trace files")
-    run = commands.add_parser("run", help="execute a cubin artifact with .npy inputs")
+    run = commands.add_parser("run", help="execute a Tensor artifact with .npy inputs")
     run.add_argument("artifact")
     run.add_argument("--input", action="append", default=[], metavar="NAME=FILE.npy")
     run.add_argument("--scalar", action="append", default=[], metavar="NAME=NUMBER")
@@ -140,10 +140,8 @@ def make_parser():
     for command in (doctor, build, run, benchmark, resolve, inspect):
         command.add_argument(
             "--compiler",
-            choices=("nvrtc", "nvcc", "wgsl")
-            if command is doctor
-            else ("nvrtc", "nvcc", "native", "wgsl"),
-            help="executable compiler (default: nvrtc; --nvcc selects nvcc)",
+            choices=("nvrtc", "nvcc", "native", "wgsl", "hipcc"),
+            help="producer compiler (default: provider-specific)",
         )
         command.add_argument(
             "--nvrtc-home", help="NVRTC library/header bundle (or TENSOR_NVRTC_HOME)"
@@ -151,7 +149,7 @@ def make_parser():
     for command in (doctor, build, run, benchmark, resolve, inspect):
         command.add_argument(
             "--provider",
-            choices=("cuda", "cpu", "webgpu"),
+            choices=("cuda", "cpu", "webgpu", "hip"),
             help="provider (default: cuda for source; inferred for artifacts)",
         )
     for command in (add, install, build, run, benchmark, resolve, inspect):

@@ -12,7 +12,7 @@ def enabled(provider):
         pytest.skip('enable provider for device column copies')
 
 
-@pytest.mark.parametrize('provider',['cpu','cuda','webgpu'])
+@pytest.mark.parametrize('provider',['cpu','cuda','webgpu','hip'])
 @pytest.mark.parametrize('dtype,width,destination_width,offset',[
     ('float32',5,9,2),('float16',6,12,2),('int32',3,7,4),('uint32',4,8,0)])
 def test_column_copy_preserves_untouched_columns_without_host_readback(provider,dtype,width,destination_width,offset,monkeypatch):
@@ -32,7 +32,7 @@ def test_column_copy_preserves_untouched_columns_without_host_readback(provider,
         assert not source._released and not destination._released
 
 
-@pytest.mark.parametrize('provider',['cpu','cuda','webgpu'])
+@pytest.mark.parametrize('provider',['cpu','cuda','webgpu','hip'])
 def test_feature_packing_copies_five_disjoint_column_groups(provider):
     enabled(provider)
     rng=np.random.default_rng(41)
@@ -47,7 +47,7 @@ def test_feature_packing_copies_five_disjoint_column_groups(provider):
         np.testing.assert_array_equal(destination.to_numpy(),np.concatenate(arrays,axis=1))
 
 
-@pytest.mark.parametrize('provider',['cpu','cuda','webgpu'])
+@pytest.mark.parametrize('provider',['cpu','cuda','webgpu','hip'])
 def test_odd_half_column_copy_obeys_backend_alignment(provider):
     enabled(provider)
     values=np.arange(9,dtype='float16').reshape(3,3)

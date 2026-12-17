@@ -14,10 +14,12 @@ def test_canonical_modules_are_available_without_retired_aliases():
         'providers.cuda.device', 'providers.cuda.driver', 'providers.cuda.graph',
         'providers.cuda.communication', 'providers.cuda.p2p',
         'providers.cpu', 'providers.webgpu.device', 'providers.webgpu.plan',
+        'providers.hip.device',
         'artifacts.format', 'artifacts.webgpu', 'artifacts.portable',
         'modules.project', 'modules.module', 'modules.resolver', 'modules.registry',
         'compiler.build', 'compiler.cuda.nvrtc', 'compiler.frontend.signature',
         'compiler.cpu', 'compiler.webgpu.build', 'compiler.webgpu.passes.matmul',
+        'compiler.hip.build', 'compiler.simt.lowering',
         'compiler.tuning', 'diagnostics', 'cli.main', 'cli.inspect', 'cli.run',
         'compiler.communication',
     )

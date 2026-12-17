@@ -3,13 +3,23 @@
 import tilelang.language as T
 
 
-def mla_partial(batch, heads, length, splits=8, block_n=32, threads=128, value_dim=576):
+def mla_partial(
+    batch,
+    heads,
+    length,
+    splits=8,
+    block_n=32,
+    threads=128,
+    value_dim=576,
+    *,
+    block_m=16,
+):
     """Dense V3-style absorbed MLA: QK=576, V=first 512 cache channels.
 
     Cache pages are contiguous, equally sized and have no padding. Each split
     writes a normalized partial and its log-sum-exp; merge is mandatory.
     """
-    depth, values, block_m = 576, 512, 16
+    depth, values = 576, 512
     if value_dim not in (512, 576):
         raise ValueError("MLA value tile must cover 512 or 576 cache channels")
     chunk = T.ceildiv(length, splits * block_n)

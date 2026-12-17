@@ -6,6 +6,13 @@ contains the detailed experimental record. The package version is currently
 
 ## Unreleased
 
+- Add an experimental AMD HIP provider with Tensor-owned SIMT lowering and
+  AMDGPU HSACO artifacts. Reuse the WebGPU tile-to-SIMT passes, keep TileLang's
+  HIP backend out of the path, and validate FP16/FP32 elementwise, GEMM, dynamic
+  shapes, and attention on an RX 6700 XT (`gfx1031`) through AMD TheRock.
+  Add a reproducible WebGPU-versus-HIP comparison for the README's matmul,
+  attention, MLA, and AKAS GGUF prefill/decode kernel families.
+
 - Add device column copies for packing model features without host readback.
   CUDA uses pitched asynchronous copies; WebGPU retains its four-byte alignment
   requirements. Preserve borrowed views and add CPU copy/view coverage.

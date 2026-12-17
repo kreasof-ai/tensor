@@ -18,6 +18,7 @@ future commitments are not yet implemented or current support claims.
 | CUDA producer | Linux and Windows pinned Python 3.12 / TileLang 0.1.14 / TVM FFI 0.1.12, NVRTC 12.9 | Exact target required on GPU-free hosts |
 | CUDA runtime | NVIDIA A10G execution and compiler-free transfer; [L40S LLT](https://github.com/kreasof-ai/loop-latent-transformer/blob/main/docs/tensor/research/llt-readiness.md) profile | Other GPUs/drivers need validation; exact SM must match |
 | WebGPU runtime | Windows RX 6700 XT through Vulkan and Linux software Vulkan CI | Software tests do not establish physical GPU performance; features/limits vary |
+| HIP runtime (experimental) | Windows RX 6700 XT (`gfx1031`) through AMD TheRock 7.14.1 | AMD-published device package, but not an officially supported HIP SDK configuration; exact target and tool versions required |
 | CPU provider | Linux x86-64 host compilation/runtime contracts | Validation provider; no general CPU performance claim |
 | macOS WebGPU | Native wgpu can use Metal | No retained physical Apple acceptance result; treat as unvalidated |
 | Optional training/inference | Specific nanoGPT and LFM2 workload profiles | No general model/framework coverage |

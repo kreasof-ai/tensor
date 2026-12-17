@@ -21,6 +21,20 @@ def execute_command(args, parser):
         from tensor.diagnostics import diagnose
         from tensor.cli.doctor import render
 
+        if args.provider == "hip":
+            from tensor.providers import Device
+
+            try:
+                with Device(args.device, provider="hip") as device:
+                    report = {
+                        "status": "run_ready",
+                        "provider": "hip",
+                        "device": device.info,
+                    }
+            except Exception as exc:
+                report = {"status": "blocked", "provider": "hip", "detail": str(exc)}
+            print(json.dumps(report, indent=2))
+            return 0 if report["status"] == "run_ready" else 1
         if args.provider == "webgpu":
             from tensor.providers.webgpu.adapter import probe
             from tensor.runtime.errors import TensorRuntimeError

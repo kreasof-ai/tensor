@@ -17,6 +17,59 @@ MAX_UNCOMPRESSED = 128 * 1024 * 1024
 MAX_MANIFEST = 2 * 1024 * 1024
 from tensor.runtime.cuda_target import TARGET
 
+# AMDGPU EF_AMDGPU_MACH values from the HSA code-object ABI. A target is only
+# accepted when its HSACO payload can be checked against the manifest target.
+HIP_TARGETS = {
+    "gfx600": 0x020,
+    "gfx601": 0x021,
+    "gfx700": 0x022,
+    "gfx701": 0x023,
+    "gfx702": 0x024,
+    "gfx703": 0x025,
+    "gfx704": 0x026,
+    "gfx801": 0x028,
+    "gfx802": 0x029,
+    "gfx803": 0x02A,
+    "gfx810": 0x02B,
+    "gfx900": 0x02C,
+    "gfx902": 0x02D,
+    "gfx904": 0x02E,
+    "gfx906": 0x02F,
+    "gfx908": 0x030,
+    "gfx909": 0x031,
+    "gfx90c": 0x032,
+    "gfx1010": 0x033,
+    "gfx1011": 0x034,
+    "gfx1012": 0x035,
+    "gfx1030": 0x036,
+    "gfx1031": 0x037,
+    "gfx1032": 0x038,
+    "gfx1033": 0x039,
+    "gfx602": 0x03A,
+    "gfx705": 0x03B,
+    "gfx805": 0x03C,
+    "gfx1035": 0x03D,
+    "gfx1034": 0x03E,
+    "gfx90a": 0x03F,
+    "gfx940": 0x040,
+    "gfx1100": 0x041,
+    "gfx1013": 0x042,
+    "gfx1150": 0x043,
+    "gfx1103": 0x044,
+    "gfx1036": 0x045,
+    "gfx1101": 0x046,
+    "gfx1102": 0x047,
+    "gfx1200": 0x048,
+    "gfx1151": 0x04A,
+    "gfx941": 0x04B,
+    "gfx942": 0x04C,
+    "gfx1201": 0x04E,
+    "gfx950": 0x04F,
+    "gfx1250": 0x049,
+    "gfx1152": 0x055,
+    "gfx1153": 0x058,
+}
+
 HASH = re.compile(r"[0-9a-f]{64}\Z")
 NAME = re.compile(r"[A-Za-z_]\w*\Z")
 
@@ -43,17 +96,21 @@ def validate_manifest(manifest: object) -> dict:
     ):
         raise ArtifactError("unsupported Tensor artifact format/version")
     provider = manifest.get("provider", "cuda") if revision >= 3 else "cuda"
-    if provider not in ("cuda", "cpu", "webgpu"):
+    if provider not in ("cuda", "cpu", "webgpu", "hip"):
         raise ArtifactError("unsupported runtime provider")
     if (
         manifest.get("kind")
-        != {"cuda": "cubin", "cpu": "native", "webgpu": "wgsl"}[provider]
+        != {"cuda": "cubin", "cpu": "native", "webgpu": "wgsl", "hip": "hsaco"}[
+            provider
+        ]
     ):
         raise ArtifactError("invalid executable kind for provider")
     target = manifest.get("target")
     if not isinstance(target, str) or (
         not TARGET.fullmatch(target)
         if provider == "cuda"
+        else target not in HIP_TARGETS
+        if provider == "hip"
         else target
         != {"cpu": "cpu-linux-x86_64", "webgpu": "webgpu-portable-v1"}[provider]
     ):
@@ -83,6 +140,18 @@ def validate_manifest(manifest: object) -> dict:
             or not isinstance(compiler.get("version"), str)
         ):
             raise ArtifactError("missing compiler provenance")
+        if provider == "hip" and (
+            compiler.get("name") != "hipcc"
+            or compiler.get("lowering") != "tensor-hip-simt-v1"
+            or compiler.get("options") != ["--genco", f"--offload-arch={target}"]
+            or not isinstance(compiler.get("pass_config"), dict)
+            or any(
+                not isinstance(compiler.get(field), str)
+                or not HASH.fullmatch(compiler[field])
+                for field in ("sha256", "lowering_sha256")
+            )
+        ):
+            raise ArtifactError("invalid HIP compiler/lowering identity")
     entrypoint = manifest.get("entrypoint")
     if not isinstance(entrypoint, str) or not NAME.fullmatch(entrypoint):
         raise ArtifactError("invalid executable entrypoint")
@@ -281,9 +350,12 @@ def validate_manifest(manifest: object) -> dict:
                 raise ValueError("WebGPU needs a static workgroup size")
         except (KeyError, ValueError) as exc:
             raise ArtifactError(str(exc)) from exc
-    image = {"cuda": "kernel.cubin", "cpu": "kernel.so", "webgpu": "kernel.wgsl"}[
-        provider
-    ]
+    image = {
+        "cuda": "kernel.cubin",
+        "cpu": "kernel.so",
+        "webgpu": "kernel.wgsl",
+        "hip": "kernel.hsaco",
+    }[provider]
     if not isinstance(files, dict) or {image, "kernel.tirx.json"} - files.keys():
         raise ArtifactError("missing executable or frontend IR")
     for name, digest in files.items():
@@ -295,6 +367,23 @@ def validate_manifest(manifest: object) -> dict:
         if not isinstance(digest, str) or not HASH.fullmatch(digest):
             raise ArtifactError(f"invalid payload hash: {name}")
     return manifest
+
+
+def validate_hsaco(image: bytes, target: str) -> None:
+    """Check the AMDGPU ELF envelope and its declared machine target."""
+    if (
+        len(image) < 64
+        or image[:7] != b"\x7fELF\x02\x01\x01"
+        or image[7] != 64  # ELFOSABI_AMDGPU_HSA
+        or int.from_bytes(image[16:18], "little") not in (2, 3)
+        or int.from_bytes(image[18:20], "little") != 224  # EM_AMDGPU
+    ):
+        raise ArtifactError("kernel.hsaco is not an AMDGPU ELF code object")
+    flags = int.from_bytes(image[48:52], "little")
+    if flags & 0xFF != HIP_TARGETS[target]:
+        raise ArtifactError(
+            f"kernel.hsaco machine does not match target {target}"
+        )
 
 
 def read_artifact(path: str | Path) -> tuple[dict, dict[str, bytes]]:
@@ -327,9 +416,12 @@ def read_artifact(path: str | Path) -> tuple[dict, dict[str, bytes]]:
         if hashlib.sha256(content).hexdigest() != manifest["files"][name]:
             raise ArtifactError(f"payload hash mismatch: {name}")
     provider = manifest.get("provider", "cuda")
-    image = {"cuda": "kernel.cubin", "cpu": "kernel.so", "webgpu": "kernel.wgsl"}[
-        provider
-    ]
+    image = {
+        "cuda": "kernel.cubin",
+        "cpu": "kernel.so",
+        "webgpu": "kernel.wgsl",
+        "hip": "kernel.hsaco",
+    }[provider]
     if provider == "webgpu":
         from tensor.artifacts.webgpu import reflect
 
@@ -346,6 +438,8 @@ def read_artifact(path: str | Path) -> tuple[dict, dict[str, bytes]]:
                 )
         except (UnicodeDecodeError, ValueError) as exc:
             raise ArtifactError(str(exc)) from exc
+    elif provider == "hip":
+        validate_hsaco(files[image], manifest["target"])
     elif not files[image].startswith(b"\x7fELF"):
         raise ArtifactError(f"{image} is not an ELF executable")
     try:

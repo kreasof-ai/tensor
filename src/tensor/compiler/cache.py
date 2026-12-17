@@ -20,7 +20,12 @@ def _cache_root(override: Path | None = None) -> Path:
 def cache_info(cache_dir: Path | None = None) -> dict:
     root = _cache_root(cache_dir)
     entries = (
-        [*root.glob("*.cubin"), *root.glob("*.so"), *root.glob("webgpu/*.tbin")]
+        [
+            *root.glob("*.cubin"),
+            *root.glob("*.so"),
+            *root.glob("webgpu/*.tbin"),
+            *root.glob("hip/*.hsaco"),
+        ]
         if root.is_dir()
         else []
     )

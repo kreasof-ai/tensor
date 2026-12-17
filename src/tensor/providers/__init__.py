@@ -11,6 +11,7 @@ PROVIDERS = {
     "cuda": "tensor.providers.cuda",
     "cpu": "tensor.providers.cpu",
     "webgpu": "tensor.providers.webgpu",
+    "hip": "tensor.providers.hip",
 }
 
 
