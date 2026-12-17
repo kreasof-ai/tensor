@@ -1,3 +1,5 @@
+# DSPARK-EXPERIMENTAL: unqualified DSpark/speculative work.
+# See DSPARK_EXPERIMENTAL.md. Do not promote without qualification.
 """GPU-free producer: original TileLang/TIRx -> portable SIMT -> WGSL bundle."""
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from tensor.compiler.webgpu.identity import lowering_hash
 from tensor.artifacts.webgpu import TARGET, reflect
 
 
+# DSPARK-EXPERIMENTAL
 def build_webgpu(
     source_path,
     output_path,
@@ -68,6 +71,9 @@ def build_webgpu(
 
     try:
         spec = export_spec(source_path, checked)
+        from tensor.compiler.serialization import warn_serialized_loops
+
+        warn_serialized_loops(source_path)
         if (
             not isinstance(spec, dict)
             or "kernel" not in spec

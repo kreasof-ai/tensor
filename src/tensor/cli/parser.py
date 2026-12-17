@@ -1,8 +1,11 @@
+# DSPARK-EXPERIMENTAL: unqualified DSpark/speculative work.
+# See DSPARK_EXPERIMENTAL.md. Do not promote without qualification.
 """Tensor command arguments."""
 
 import argparse
 
 
+# DSPARK-EXPERIMENTAL
 def make_parser():
     parser = argparse.ArgumentParser(prog="tensor", description="Tensor kernel tooling")
     from tensor import __version__
@@ -97,7 +100,7 @@ def make_parser():
     )
     inspect.add_argument("path", help=".tbin artifact or TileLang Python source")
     inspect.add_argument(
-        "--stage", choices=("manifest", "tirx", "target", "passes"), default="manifest"
+        "--stage", choices=("manifest", "tirx", "target", "passes", "serialization"), default="manifest"
     )
     inspect.add_argument("--target", help="CUDA target for source lowering")
     inspect.add_argument("--nvcc", help="explicit compiler used by --compile")

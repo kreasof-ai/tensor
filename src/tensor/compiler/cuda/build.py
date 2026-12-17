@@ -1,3 +1,5 @@
+# DSPARK-EXPERIMENTAL: unqualified DSpark/speculative work.
+# See DSPARK_EXPERIMENTAL.md. Do not promote without qualification.
 """Lower TileLang kernels and build verified CUDA artifacts."""
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from tensor.diagnostics import TARGET, check_device, check_packages, check_provi
 from tensor.runtime.abi import runtime_requirement, workspace_requirement
 
 
+# DSPARK-EXPERIMENTAL
 def build_cuda(
     source_path: Path,
     output_path: Path,
@@ -67,6 +70,9 @@ def build_cuda(
         raise BuildError(
             f"source execution failed: {type(exc).__name__}: {exc}"
         ) from exc
+    from tensor.compiler.serialization import warn_serialized_loops
+
+    warn_serialized_loops(source_path)
     if (
         not isinstance(spec, dict)
         or "kernel" not in spec

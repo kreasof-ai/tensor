@@ -1,3 +1,5 @@
+# DSPARK-EXPERIMENTAL: unqualified DSpark/speculative work.
+# See DSPARK_EXPERIMENTAL.md. Do not promote without qualification.
 """WebGPU allocations, pipelines and dispatch."""
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from tensor.runtime.session import Session
 from tensor.runtime.signature import bind_shapes, resolve_launch, scalar_value
 
 
+# DSPARK-EXPERIMENTAL
 class Device(Session):
     device_type = 256
     error = TensorRuntimeError
@@ -210,6 +213,24 @@ class Device(Session):
             )
         finally:
             staging.unmap()
+
+    # DSPARK-EXPERIMENTAL
+    def download_many(self, buffers):
+        """Read multiple buffers through one queue submission and fence."""
+        buffers = list(buffers)
+        if not buffers:
+            return []
+        staging = [self._readback_staging(buffer) for buffer in buffers]
+        encoder = self._gpu.create_command_encoder()
+        for buffer, destination in zip(buffers, staging):
+            encoder.copy_buffer_to_buffer(
+                buffer._storage, 0, destination, 0, buffer._allocated
+            )
+        self._gpu.queue.submit([encoder.finish()])
+        return [
+            self._map_readback(buffer, destination)
+            for buffer, destination in zip(buffers, staging)
+        ]
 
     def _download(self, buffer):
         staging = self._readback_staging(buffer)

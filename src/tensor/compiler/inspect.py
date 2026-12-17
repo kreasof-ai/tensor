@@ -1,3 +1,5 @@
+# DSPARK-EXPERIMENTAL: unqualified DSpark/speculative work.
+# See DSPARK_EXPERIMENTAL.md. Do not promote without qualification.
 """Source inspection over TileLang's existing lowering and trace hooks."""
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from pathlib import Path
 from tensor.diagnostics import TARGET, check_device
 
 
+# DSPARK-EXPERIMENTAL
 def inspect_source(
     path: Path,
     *,
@@ -25,6 +28,12 @@ def inspect_source(
         raise ValueError("inspect source must be an existing Python file")
     if stage == "manifest":
         raise ValueError("source has no artifact manifest; use tirx, target, or passes")
+    if stage == "serialization":
+        from tensor.compiler.serialization import format_findings
+        from tensor.compiler.serialization import inspect_source as inspect_serialization
+
+        findings = inspect_serialization(path)
+        return format_findings(findings)
     if provider == "webgpu":
         if target not in (None, "webgpu-portable-v1"):
             raise ValueError("WebGPU inspection needs target webgpu-portable-v1")
