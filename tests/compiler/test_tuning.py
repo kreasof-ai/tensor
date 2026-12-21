@@ -124,7 +124,7 @@ def test_measurement_rejects_unsupported_provider_and_invalid_budget():
     from types import SimpleNamespace
 
     from tensor.compiler.tuning import measure
-    with pytest.raises(ValueError, match="CUDA or WebGPU"):
+    with pytest.raises(ValueError, match="CUDA, WebGPU or HIP"):
         measure(SimpleNamespace(info={"provider": "cpu"}), lambda: None)
     with pytest.raises(ValueError, match="measurement counts"):
         measure(SimpleNamespace(info={"provider": "webgpu"}), lambda: None, samples=0)

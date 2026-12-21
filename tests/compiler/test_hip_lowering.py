@@ -20,6 +20,20 @@ HIPCC = pytest.mark.skipif(
 )
 
 
+def test_hip_drops_only_misplaced_unroll_pragmas():
+    from tensor.compiler.hip.lowering import _drop_misplaced_unroll_pragmas
+
+    source = """#pragma unroll
+int declaration;
+#pragma unroll
+for (int i = 0; i < 4; ++i) {}
+"""
+    repaired = _drop_misplaced_unroll_pragmas(source)
+    assert (
+        repaired == "int declaration;\n#pragma unroll\nfor (int i = 0; i < 4; ++i) {}\n"
+    )
+
+
 @pytest.mark.parametrize(
     "example",
     [
@@ -80,6 +94,9 @@ __1.w = vec4<f32>(a, b, c, d);
     assert "vec4<f32>(a, b, c, d).z;" in repaired
     assert "vec4<f32>(a, b, c, d).w;" in repaired
 
+    half = "    ((half2*)(&(__1.x)))->x = vec2<f16>(value);\n"
+    assert _repair_vector_extern_components(half).endswith("vec2<f16>(value).x;")
+
 
 def test_hip_header_has_portable_extern_helpers():
     kernel = export_spec(ROOT / "examples" / "elementwise.py", None)["kernel"]
@@ -89,7 +106,15 @@ def test_hip_header_has_portable_extern_helpers():
         "tensor_byte_align_u32",
         "tensor_subgroup_size",
         "subgroupShuffleXor",
+        "subgroupShuffle",
+        "subgroupAdd",
+        "subgroupMax",
         "float32x4",
+        "float32x2",
+        "float16x2",
+        "dot4I8Packed",
+        "tensor_sum2_f16_vec",
+        "bitcast",
     ):
         assert helper in source
 

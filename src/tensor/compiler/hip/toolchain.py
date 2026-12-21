@@ -137,7 +137,7 @@ class HipCompiler:
                     capture_output=True,
                     text=True,
                     check=True,
-                    timeout=30,
+                    timeout=120,
                 )
                 targets = [
                     line.strip()
@@ -160,7 +160,7 @@ class HipCompiler:
                     capture_output=True,
                     text=True,
                     check=True,
-                    timeout=30,
+                    timeout=120,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 raise BuildError(f"HIP code-object unbundling failed: {exc}") from exc

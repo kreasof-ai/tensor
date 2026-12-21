@@ -106,6 +106,31 @@ def test_hip_flash_attention_matches_numpy(tmp_path):
 
 
 @HIP
+def test_hip_completed_call_tuning_measurement(tmp_path):
+    from tensor.compiler.tuning import measure
+
+    artifact = build(tmp_path, "elementwise.py")
+    with tx.Device(provider="hip") as device:
+        kernel = device.load(artifact)
+        values = device.from_numpy(np.arange(129, dtype=np.float32))
+        ones = device.ones(129)
+        result = device.empty(129)
+        timing = measure(
+            device,
+            lambda: kernel.launch(values, ones, result),
+            warmup=1,
+            samples=2,
+            repeats=2,
+        )
+        assert timing["metric"] == "completed_seconds"
+        assert timing["median_seconds"] > 0
+        np.testing.assert_array_equal(
+            result.to_numpy(),
+            np.maximum(2 * np.arange(129, dtype=np.float32) + 1, 0),
+        )
+
+
+@HIP
 def test_hip_session_lifetimes_device_copies_and_events(tmp_path, monkeypatch):
     artifact = build(tmp_path, "elementwise.py")
     with tx.Device(provider="hip") as device:

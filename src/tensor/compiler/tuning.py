@@ -324,7 +324,7 @@ def measure_cuda_sequence(device, callbacks, *, warmup=1, samples=3, reset=None)
 def measure(device, callback, *, warmup=3, samples=7, repeats=10, reset=None):
     """Measure completed work, excluding trial-state reset.
 
-    CUDA reports event latency; WebGPU reports synchronized completed-call
+    CUDA reports event latency; WebGPU and HIP report synchronized completed-call
     latency. Mutable callbacks supply reset before every invocation.
     """
     provider = device.info["provider"]
@@ -335,8 +335,8 @@ def measure(device, callback, *, warmup=3, samples=7, repeats=10, reset=None):
         )
         return {**result, "metric": "gpu_seconds",
                 "median_seconds": result["median_gpu_seconds"]}
-    if provider != "webgpu":
-        raise ValueError("kernel tuning requires CUDA or WebGPU")
+    if provider not in ("webgpu", "hip"):
+        raise ValueError("kernel tuning requires CUDA, WebGPU or HIP")
     if (any(type(v) is not int or v < 1 for v in (samples, repeats))
             or type(warmup) is not int or warmup < 0):
         raise ValueError("invalid measurement counts")

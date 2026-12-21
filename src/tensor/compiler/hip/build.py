@@ -13,6 +13,7 @@ import time
 import zipfile
 from importlib.metadata import version
 from pathlib import Path
+from threading import Lock
 
 from tensor.artifacts.format import (
     FORMAT,
@@ -28,6 +29,33 @@ from tensor.compiler.hip.identity import lowering_hash
 from tensor.compiler.hip.lowering import hip_source, lower_hip_kernel
 from tensor.compiler.hip.toolchain import HipCompiler
 from tensor.runtime.abi import runtime_requirement, workspace_requirement
+
+
+_VERSION_LOCK = Lock()
+_PACKAGE_VERSIONS = None
+
+
+def _package_versions():
+    # importlib.metadata discovery is not reliable under concurrent builds.
+    global _PACKAGE_VERSIONS
+    if _PACKAGE_VERSIONS is None:
+        with _VERSION_LOCK:
+            if _PACKAGE_VERSIONS is None:
+                import time
+                from importlib.metadata import PackageNotFoundError
+
+                for attempt in range(5):
+                    try:
+                        _PACKAGE_VERSIONS = (
+                            version("tilelang"),
+                            version("apache-tvm-ffi"),
+                        )
+                        break
+                    except PackageNotFoundError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.01)
+    return _PACKAGE_VERSIONS
 
 
 def build_hip(
@@ -127,13 +155,14 @@ def build_hip(
         ):
             raise BuildError("outputs must be distinct kernel buffer names")
         toolchain = HipCompiler()
+        tilelang_version, tvm_ffi_version = _package_versions()
         compiler_identity = {
             **toolchain.identity(target),
             "lowering": "tensor-hip-simt-v1",
             "lowering_sha256": lowering_hash(),
             "pass_config": {},
-            "tilelang_version": version("tilelang"),
-            "tvm_ffi_version": version("apache-tvm-ffi"),
+            "tilelang_version": tilelang_version,
+            "tvm_ffi_version": tvm_ffi_version,
         }
         source_hash = (
             checked[0]["source_sha256"]
@@ -191,8 +220,8 @@ def build_hip(
             "abi": abi,
             "launch": launch,
             "source_sha256": source_hash,
-            "tilelang_version": version("tilelang"),
-            "tvm_ffi_version": version("apache-tvm-ffi"),
+            "tilelang_version": tilelang_version,
+            "tvm_ffi_version": tvm_ffi_version,
             "op_set": _op_set(frontend_ir),
             "files": {
                 name: hashlib.sha256(data).hexdigest() for name, data in files.items()

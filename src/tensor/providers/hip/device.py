@@ -101,6 +101,8 @@ class _Driver:
             "hipGetDevicePropertiesR0600": [ptr, integer],
             "hipDeviceSynchronize": [],
             "hipStreamSynchronize": [ptr],
+            "hipStreamCreate": [c.POINTER(ptr), uint],
+            "hipStreamDestroy": [ptr],
             "hipMalloc": [c.POINTER(ptr), size],
             "hipFree": [ptr],
             "hipMemcpyHtoD": [ptr, ptr, size],
@@ -185,12 +187,14 @@ class Device(Session):
         self._events = set()
         self._generation = 0
         self._open = False
+        self.stream = c.c_void_p()
 
     def __enter__(self):
         if self._open:
             raise self.error("device session is already open")
         self.driver.call("hipSetDevice", self.ordinal)
         self._generation += 1
+        self.driver.call("hipStreamCreate", c.byref(self.stream), 0)
         self._start_session()
         self._open = True
         return self
@@ -251,7 +255,7 @@ class Device(Session):
     def zeros(self, shape, dtype="float32"):
         buffer = self.empty(shape, dtype)
         try:
-            self.driver.call("hipMemsetD8Async", buffer.pointer, 0, buffer.nbytes, None)
+            self.driver.call("hipMemsetD8Async", buffer.pointer, 0, buffer.nbytes, self.stream)
             return buffer
         except BaseException:
             buffer._dispose()
@@ -291,7 +295,7 @@ class Device(Session):
                 destination.pointer,
                 source.pointer,
                 source.nbytes,
-                None,
+                self.stream,
             )
 
     def _copy_columns(self, destination, source, offset):
@@ -313,7 +317,7 @@ class Device(Session):
                 destination.pointer + (row * destination.shape[1] + offset) * width,
                 source.pointer + row * source.shape[1] * width,
                 source.shape[1] * width,
-                None,
+                self.stream,
             )
 
     def _dispose_buffer(self, buffer):
@@ -359,7 +363,7 @@ class Device(Session):
             *descriptor.grid,
             *descriptor.block,
             descriptor.shared_memory_bytes,
-            None,
+            self.stream,
             call.cuda_parameters(),
             None,
         )
@@ -369,7 +373,7 @@ class Device(Session):
         handle = c.c_void_p()
         self.driver.call("hipEventCreate", c.byref(handle), 0)
         try:
-            self.driver.call("hipEventRecord", handle, None)
+            self.driver.call("hipEventRecord", handle, self.stream)
         except BaseException:
             self.driver.call("hipEventDestroy", handle)
             raise
@@ -380,7 +384,7 @@ class Device(Session):
     def wait(self, event):
         self._check()
         event._check(self)
-        self.driver.call("hipStreamWaitEvent", None, event.handle, 0)
+        self.driver.call("hipStreamWaitEvent", self.stream, event.handle, 0)
 
     def _dispose_event(self, event):
         self.driver.call("hipEventDestroy", event.handle)
@@ -406,6 +410,10 @@ class Device(Session):
         self._buffers.clear()
         self._modules.clear()
         self._events.clear()
+        if self.stream.value:
+            self.driver.call("hipStreamSynchronize", self.stream)
+            self.driver.call("hipStreamDestroy", self.stream)
+            self.stream = c.c_void_p()
         if errors:
             raise errors[0]
 

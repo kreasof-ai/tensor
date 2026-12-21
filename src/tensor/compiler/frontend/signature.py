@@ -188,7 +188,14 @@ def device_signature(
     for parameter, declaration in zip(function.params, parameters):
         match = re.search(r"([A-Za-z_]\w*)\s*$", declaration)
         parameter_name, dtype = str(parameter.name), str(parameter.dtype)
-        if not match or match[1] != parameter_name:
+        if not match:
+            raise ValueError(
+                "lowered argument order/names do not match emitted CUDA signature"
+            )
+        emitted_name = match[1]
+        if emitted_name != parameter_name and not re.fullmatch(
+            re.escape(parameter_name) + r"_\d+", emitted_name
+        ):
             raise ValueError(
                 "lowered argument order/names do not match emitted CUDA signature"
             )
