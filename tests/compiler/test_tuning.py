@@ -4,6 +4,20 @@ import pytest
 import os
 
 
+def _parallel_probe(request):
+    import time
+    from pathlib import Path
+
+    directory = Path(request["directory"])
+    (directory / f"{request['id']}.started").write_text("ready")
+    deadline = time.monotonic() + 10
+    while len(list(directory.glob("*.started"))) < 2:
+        if time.monotonic() > deadline:
+            raise TimeoutError("parallel worker did not start")
+        time.sleep(0.01)
+    return request["id"]
+
+
 def test_region_selection_reuses_bank_and_gates_each_measured_shape():
     from tensor.compiler.tuning import select_regions
 
@@ -156,3 +170,48 @@ def test_multi_shape_search_reuses_builds_and_releases_after_partial_failure():
     assert events.count(("build", 16)) == events.count(("release", 16)) == 1
     assert events[-1] == ("release", 64)
     assert ("evaluate", 64, 33) not in events
+
+
+def test_build_many_validates_requests_and_captures_failures(monkeypatch, tmp_path):
+    import tensor
+    from tensor.compiler.tuning import build_many
+
+    calls = []
+    def fake_build(source, out, **kwargs):
+        calls.append((source, out, kwargs))
+        if source == "bad.py":
+            raise ValueError("bad candidate")
+        return {"status": "built", "path": str(out)}
+
+    monkeypatch.setattr(tensor, "build", fake_build)
+    results = build_many(
+        [
+            ("a.py", tmp_path / "a.tbin"),
+            {"source": "bad.py", "out": tmp_path / "bad.tbin",
+             "provider": "hip", "target": "gfx1031"},
+        ]
+    )
+    assert [result["status"] for result in results] == ["built", "failed"]
+    assert results[0]["result"]["path"] == str(tmp_path / "a.tbin")
+    assert "ValueError: bad candidate" in results[1]["error"]
+    assert calls[1][2] == {"provider": "hip", "target": "gfx1031"}
+    with pytest.raises(ValueError, match="at least one"):
+        build_many([])
+    with pytest.raises(ValueError, match="source and out"):
+        build_many([{"source": "missing-out.py"}])
+    with pytest.raises(ValueError, match="positive integer"):
+        build_many([("a.py", "a.tbin")], workers=0)
+    with pytest.raises(ValueError, match="unknown|source and out"):
+        build_many([{"source": "a.py", "out": "a.tbin", "unknown": 1}])
+
+
+def test_build_many_workers_run_concurrently(tmp_path):
+    from tensor.compiler.tuning import _run_build_requests
+
+    requests = [
+        {"source": "a.py", "out": "a.tbin", "directory": str(tmp_path), "id": "a"},
+        {"source": "b.py", "out": "b.tbin", "directory": str(tmp_path), "id": "b"},
+    ]
+    results = _run_build_requests(requests, 2, _parallel_probe)
+    assert [result["status"] for result in results] == ["built", "built"]
+    assert [result["result"] for result in results] == ["a", "b"]

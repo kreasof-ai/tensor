@@ -203,6 +203,34 @@ programming and a per-measured-point slowdown limit. It does not build new
 images. Region boundaries lie between measured points; unmeasured integers
 have dispatch coverage but carry no measured performance claim.
 
+`tensor.compiler.tuning.build_many` builds independent source files with
+optional process parallelism. Each request is a `(source, out)` pair or a
+mapping with `source`, `out` and optional `tensor.build` keywords. Results
+retain request order and carry `status`, `seconds`, and either `result` or
+`error`, so one failed candidate does not discard the rest. The default
+`workers=1` runs in the caller. Larger values use fresh spawned Python
+processes to avoid sharing compiler state:
+
+```python
+from tensor.compiler.tuning import build_many
+
+results = build_many(
+    [
+        {"source": "candidate_a.py", "out": "build/a.tbin",
+         "provider": "hip", "target": "gfx1031"},
+        {"source": "candidate_b.py", "out": "build/b.tbin",
+         "provider": "hip", "target": "gfx1031"},
+    ],
+    workers=4,
+)
+assert all(item["status"] == "built" for item in results)
+```
+
+Scripts using `workers > 1` must guard their entry point with
+`if __name__ == "__main__":`. Parallel builds accelerate independent candidate
+or portfolio production; they do not change artifact contents or the runtime,
+and a single kernel still compiles once.
+
 For a streaming workload, `cuda_working_set(device, weight_bytes, out=path)`
 from `tensor.compiler.tuning` supplies an independent canonical matrix product
 and a serializable description. Use its launch callback in measurement's

@@ -7,8 +7,104 @@ import math
 import statistics
 import time
 from contextlib import contextmanager
+from itertools import repeat
 
 import numpy as np
+
+
+def _normalize_build_request(request):
+    """Return a process-safe `tensor.build` request or reject its shape."""
+    from collections.abc import Mapping
+
+    if isinstance(request, Mapping):
+        values = dict(request)
+        source, out = values.pop("source", None), values.pop("out", None)
+    elif isinstance(request, (tuple, list)) and len(request) == 2:
+        source, out = request
+        values = {}
+    else:
+        raise ValueError("build requests must be mappings or (source, out) pairs")
+    allowed = {"target", "nvcc", "cache_dir", "compiler", "nvrtc_home", "provider"}
+    unknown = set(values) - allowed
+    if unknown:
+        raise ValueError("unknown build request options: " + ", ".join(sorted(unknown)))
+    if source is None or out is None:
+        raise ValueError(
+            "build requests need source and out, with only "
+            + ", ".join(sorted(allowed))
+        )
+    return {"source": source, "out": out, "options": values}
+
+
+def _build_source(request):
+    import tensor
+
+    return tensor.build(request["source"], request["out"], **request["options"])
+
+
+def _invoke_build_request(runner, request):
+    started = time.perf_counter()
+    try:
+        result = runner(request)
+        return {
+            "status": "built",
+            "source": request["source"],
+            "out": request["out"],
+            "result": result,
+            "seconds": time.perf_counter() - started,
+        }
+    except Exception as error:
+        return {
+            "status": "failed",
+            "source": request["source"],
+            "out": request["out"],
+            "error": f"{type(error).__name__}: {error}",
+            "seconds": time.perf_counter() - started,
+        }
+
+
+def _run_build_requests(requests, workers, runner):
+    """Run normalized requests in order, capturing individual failures."""
+    if workers == 1:
+        return [_invoke_build_request(runner, request) for request in requests]
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    # Spawn fresh interpreters: compiler stacks and device contexts must not be
+    # inherited across candidates. Callers need a normal __main__ guard.
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=workers, mp_context=context) as executor:
+        return list(
+            executor.map(
+                _invoke_build_request,
+                repeat(runner),
+                requests,
+                chunksize=1,
+            )
+        )
+
+
+def build_many(requests, *, workers=1):
+    """Build independent Tensor sources with optional process parallelism.
+
+    Each request is a ``(source, out)`` pair or a mapping with ``source``,
+    ``out`` and optional `tensor.build` keywords (``provider``, ``target``,
+    ``cache_dir``, ``compiler``, ``nvcc``, ``nvrtc_home``). Results retain
+    request order and contain ``status``, ``seconds``, and either ``result``
+    or ``error``. A failed candidate does not discard other builds.
+
+    ``workers=1`` runs in the caller. Larger values use fresh spawned Python
+    processes so compiler state is not shared. Scripts using them must guard
+    their entry point with ``if __name__ == "__main__":``.
+    """
+    if type(workers) is not int or workers < 1:
+        raise ValueError("build workers must be a positive integer")
+    normalized = [_normalize_build_request(request) for request in requests]
+    if not normalized:
+        raise ValueError("build_many needs at least one request")
+    return _run_build_requests(
+        normalized, min(workers, len(normalized)), _build_source
+    )
 
 
 @contextmanager

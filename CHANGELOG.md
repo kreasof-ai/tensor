@@ -6,6 +6,11 @@ contains the detailed experimental record. The package version is currently
 
 ## Unreleased
 
+- Add `tensor.compiler.tuning.build_many` for ordered, process-isolated parallel
+  candidate builds. Independent sources compile concurrently with per-request
+  failure capture; the default stays sequential, and the compiler-free runtime
+  is unchanged.
+
 - Add an experimental AMD HIP provider with Tensor-owned SIMT lowering and
   AMDGPU HSACO artifacts. Reuse the WebGPU tile-to-SIMT passes, keep TileLang's
   HIP backend out of the path, and validate FP16/FP32 elementwise, GEMM, dynamic
